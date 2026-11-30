@@ -64,6 +64,7 @@ class PlatformFallbackTest(unittest.TestCase):
                 os.environ,
                 PATH=f"{fakebin}:{os.environ['PATH']}",
                 KEPLER_LICENSE_KEY="test-only",
+                KEPLER_ACCEPT_TERMS="v1",
                 KEPLER_DRY_RUN="1",
                 KEPLER_INSTALL_DIR=str(root / "install"),
             )

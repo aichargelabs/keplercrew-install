@@ -11,9 +11,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # then removal of the stale-live-record escape.
 # 2026-11-27: skip live-run lookup when no data home is configured.
 # Only the installer guard block changed in the stable scripts; release logic is frozen.
+# 2026-11-30: licence terms gate (KeplerCrew Licence Terms v1.0) after the licence check;
+# release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "7fb08b67af825c5b00c6fc0d686a5ecb200d42ae7fe2a6e2516438a60734aa13",
-    "install.sh": "3d6d70d46d64362cac94d5326077e87c883ed0f5a154939e3ee47f3fddda8ac7",
+    "install.ps1": "f5f528144abc3b9e903a8b44344d5034ee04b344af32fced5beb73093a825136",
+    "install.sh": "cdd471ffe2cf764cfb339364221cbc868824c5b9a2e26183617819ec3558f09a",
 }
 
 

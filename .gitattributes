@@ -1,2 +1,3 @@
 install.sh text eol=lf
 uninstall.sh text eol=lf
+terms/*.txt -text

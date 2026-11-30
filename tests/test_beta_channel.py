@@ -109,6 +109,7 @@ class BetaChannelTest(unittest.TestCase):
             env.update(
                 PATH=f"{fakebin}:{os.environ['PATH']}",
                 KEPLER_LICENSE_KEY="test-only",
+                KEPLER_ACCEPT_TERMS="v1",
                 KEPLER_DRY_RUN="1" if dry_run else "0",
                 KEPLER_INSTALL_DIR=str(install_dir),
                 FAKE_RELEASES=json.dumps(releases),

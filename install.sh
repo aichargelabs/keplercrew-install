@@ -8,6 +8,7 @@
 #   KEPLER_DRY_RUN      set to 1 to resolve and print the release without downloading
 #   KEPLER_INSTALL_DIR  optional install directory (default: ~/.local/share/keplercrew or $XDG_DATA_HOME/keplercrew)
 #   KEPLER_NO_LAUNCH    set to 1 to skip launching after install
+#   KEPLER_ACCEPT_TERMS set to v1 to accept the KeplerCrew Licence Terms without a prompt
 #   KEPLER_FORCE        set to 1 to reinstall even when already on the resolved version
 # Author: aichargelabs.
 
@@ -204,6 +205,183 @@ if [ "$valid" != "true" ]; then
     exit 1
 fi
 echo "License OK."
+
+# 2b. Licence terms: accepted before anything is downloaded. A decline stops
+#     here and nothing is installed.
+TERMS_VERSION="1.0"
+TERMS_SHA256="40ed07c80dbc02603e99136cee2dee1fa4adfc7fd300ca27124c98b259e52ac1"
+TERMS_PAGE_URL="https://get.keplercrew.com/terms/v1/"
+TERMS_TEXT_URL="https://get.keplercrew.com/terms/v1.txt"
+TERMS_RECORD_URL="https://admin.aichargelabs.com/api/metering/terms-acceptance"
+TERMS_FILE="$LICENSE_DIR/terms-acceptance.json"
+TERMS_CHANNEL="stable"
+
+terms_sha256_of() {
+    if command -v sha256sum >/dev/null 2>&1; then
+        sha256sum | cut -d' ' -f1
+    elif command -v shasum >/dev/null 2>&1; then
+        shasum -a 256 | cut -d' ' -f1
+    else
+        cat >/dev/null
+        echo ""
+    fi
+}
+
+terms_field() {
+    sed -n "s/.*\"$1\"[[:space:]]*:[[:space:]]*\"\([^\"]*\)\".*/\1/p" "$2" 2>/dev/null | head -1
+}
+
+# A one-way hash of the machine id; the raw id never leaves the machine.
+terms_device_id() {
+    _terms_raw=""
+    if [ -r /etc/machine-id ]; then
+        _terms_raw=$(tr -d ' \n\r' < /etc/machine-id 2>/dev/null || true)
+    elif command -v ioreg >/dev/null 2>&1; then
+        _terms_raw=$(ioreg -rd1 -c IOPlatformExpertDevice 2>/dev/null | sed -n 's/.*"IOPlatformUUID" = "\([^"]*\)".*/\1/p' | head -1)
+    fi
+    if [ -z "$_terms_raw" ]; then
+        echo "unknown"
+        return 0
+    fi
+    _terms_hash=$(printf 'keplercrew-device:%s' "$(printf '%s' "$_terms_raw" | tr 'A-Z' 'a-z')" | terms_sha256_of)
+    if printf '%s' "$_terms_hash" | grep -Eq '^[0-9a-f]{64}$'; then
+        echo "$_terms_hash"
+    else
+        echo "unknown"
+    fi
+}
+
+terms_show_summary() {
+    echo ""
+    echo "------------------------------------------------------------------------"
+    echo " KeplerCrew Licence Terms v$TERMS_VERSION  -  AICHARGE LABS PRIVATE LIMITED"
+    echo "------------------------------------------------------------------------"
+    echo " - Licensed to you, not sold. Keep your key private. No sharing or resale."
+    echo " - No copying, reverse engineering or bypassing licence controls."
+    echo " - KeplerCrew can change files and run commands where you allow it."
+    echo "   Use version control and backups. Review all output before use."
+    echo " - You own what you build. AI output can be wrong; you check it."
+    echo " - You pay for any AI or third-party service you connect."
+    echo ' - Provided "as is". Our liability is capped at fees paid in 12 months.'
+    echo " - Indian law. Arbitration in Chennai."
+    echo ""
+    echo " Full terms: $TERMS_PAGE_URL"
+    echo "------------------------------------------------------------------------"
+}
+
+# Prints the exact terms text, but only when it matches the pinned hash.
+terms_show_full() {
+    _terms_tmp=$(mktemp)
+    if curl -fsSL -m 20 "$TERMS_TEXT_URL" -o "$_terms_tmp" 2>/dev/null \
+        && [ "$(terms_sha256_of < "$_terms_tmp")" = "$TERMS_SHA256" ]; then
+        echo ""
+        cat "$_terms_tmp"
+    else
+        echo "Could not load the full terms here. Read them at $TERMS_PAGE_URL"
+    fi
+    rm -f "$_terms_tmp"
+}
+
+terms_write_record() {
+    _terms_dir=$(dirname "$TERMS_FILE")
+    if mkdir -p "$_terms_dir" 2>/dev/null && chmod 700 "$_terms_dir" 2>/dev/null \
+        && printf '{\n  "terms_version": "%s",\n  "terms_sha256": "%s",\n  "terms_url": "%s",\n  "license_id": "%s",\n  "device_id": "%s",\n  "accepted_text": "%s",\n  "accepted_at": "%s",\n  "installer": "install.sh",\n  "channel": "%s",\n  "recorded_remote": %s\n}\n' \
+            "$TERMS_VERSION" "$TERMS_SHA256" "$TERMS_PAGE_URL" "$license_id" "$terms_device" \
+            "$terms_accepted_text" "$terms_accepted_at" "$TERMS_CHANNEL" "$terms_remote" > "$TERMS_FILE" 2>/dev/null; then
+        return 0
+    fi
+    echo "Could not save the terms acceptance on this machine."
+    return 0
+}
+
+# Records the acceptance with AiChargeLabs. A failure never blocks the install.
+# The key travels in a curl config on stdin, never on the command line.
+terms_send_record() {
+    _terms_body=$(mktemp)
+    printf '{"license_id":"%s","terms_version":"%s","terms_sha256":"%s","device_id":"%s","accepted_text":"%s","accepted_at":"%s","installer":"install.sh","channel":"%s"}' \
+        "$license_id" "$TERMS_VERSION" "$TERMS_SHA256" "$terms_device" "$terms_accepted_text" "$terms_accepted_at" "$TERMS_CHANNEL" > "$_terms_body"
+    if printf 'header = "Authorization: License %s"\n' "$key" | curl -fsS -m 15 -K - -X POST "$TERMS_RECORD_URL" \
+        -H "Content-Type: application/json" --data-binary @"$_terms_body" -o /dev/null 2>/dev/null; then
+        rm -f "$_terms_body"
+        return 0
+    fi
+    rm -f "$_terms_body"
+    return 1
+}
+
+license_id=$(printf '%s' "$resp" | sed -n 's/.*"data":{"id":"\([^"]*\)".*/\1/p' | head -1)
+if ! printf '%s' "$license_id" | grep -Eq '^[A-Za-z0-9-]{1,64}$'; then
+    license_id=""
+fi
+terms_accepted_text=""
+terms_accepted_at=""
+terms_device=""
+terms_remote="false"
+if [ -n "$license_id" ] && [ -f "$TERMS_FILE" ] \
+    && [ "$(terms_field terms_version "$TERMS_FILE")" = "$TERMS_VERSION" ] \
+    && [ "$(terms_field terms_sha256 "$TERMS_FILE")" = "$TERMS_SHA256" ] \
+    && [ "$(terms_field license_id "$TERMS_FILE")" = "$license_id" ]; then
+    terms_accepted_text=$(terms_field accepted_text "$TERMS_FILE")
+    terms_accepted_at=$(terms_field accepted_at "$TERMS_FILE")
+    terms_device=$(terms_field device_id "$TERMS_FILE")
+    if grep -q '"recorded_remote"[[:space:]]*:[[:space:]]*true' "$TERMS_FILE" 2>/dev/null; then
+        terms_remote="true"
+    fi
+    echo "KeplerCrew Licence Terms v$TERMS_VERSION already accepted ($terms_accepted_at)."
+else
+    terms_show_summary
+    if [ -n "${KEPLER_ACCEPT_TERMS-}" ]; then
+        _terms_env=$(printf '%s' "$KEPLER_ACCEPT_TERMS" | tr -d ' \t' | tr 'V' 'v')
+        if [ "$_terms_env" = "v1" ]; then
+            terms_accepted_text="KEPLER_ACCEPT_TERMS=v1"
+        else
+            printf '%s\n' "Error: KEPLER_ACCEPT_TERMS is \"$KEPLER_ACCEPT_TERMS\" but the current terms are v1. Read them at $TERMS_PAGE_URL and set KEPLER_ACCEPT_TERMS=v1 to accept. Nothing was installed (error TERMS-VERSION)." >&2
+            exit 1
+        fi
+    else
+        if ! (exec </dev/tty) 2>/dev/null; then
+            printf '%s\n' "Error: the KeplerCrew Licence Terms v$TERMS_VERSION must be accepted before installing. Read them at $TERMS_PAGE_URL and set KEPLER_ACCEPT_TERMS=v1 to accept them. Nothing was installed (error TERMS-REQUIRED)." >&2
+            exit 1
+        fi
+        _terms_tries=0
+        while [ "$_terms_tries" -lt 5 ]; do
+            _terms_tries=$((_terms_tries + 1))
+            printf 'Type I AGREE to accept, V to read the full terms, anything else to cancel: ' >&2
+            _terms_answer=""
+            read -r _terms_answer </dev/tty || _terms_answer=""
+            _terms_answer=$(printf '%s' "$_terms_answer" | tr -s ' \t' '  ' | sed 's/^ *//;s/ *$//' | tr 'a-z' 'A-Z')
+            case "$_terms_answer" in
+                "I AGREE")
+                    terms_accepted_text="I AGREE"
+                    break
+                    ;;
+                V|VIEW)
+                    terms_show_full
+                    ;;
+                *)
+                    break
+                    ;;
+            esac
+        done
+        if [ "$terms_accepted_text" != "I AGREE" ]; then
+            printf '%s\n' "Error: you did not accept the KeplerCrew Licence Terms v$TERMS_VERSION. Nothing was installed (error TERMS-DECLINED)." >&2
+            exit 1
+        fi
+    fi
+    terms_device=$(terms_device_id)
+    terms_accepted_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+    echo "Terms accepted ($terms_accepted_text)."
+fi
+if [ "${KEPLER_DRY_RUN-}" = "1" ]; then
+    echo "Dry run: the terms acceptance is not recorded."
+elif [ "$terms_remote" != "true" ]; then
+    if terms_send_record; then
+        terms_remote="true"
+    else
+        echo "Could not record the terms acceptance with AiChargeLabs right now. It is kept on this machine and sent on the next run."
+    fi
+    terms_write_record
+fi
 
 # 3. Resolve the release (latest published stable, or KEPLER_VERSION).
 echo "Fetching available releases..."
@@ -609,6 +787,9 @@ chmod 700 "$LICENSE_DIR"
 umask 0077
 printf '%s' "$key" > "$LICENSE_FILE"
 chmod 600 "$LICENSE_FILE"
+
+# The folder swap replaced licenses/, so keep the terms acceptance next to the key.
+terms_write_record
 
 # Write version.txt LAST, only after swap succeeded.
 printf '%s' "$version" > "$INST_VERSION_FILE"

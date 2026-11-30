@@ -78,6 +78,16 @@ curl -fsSL https://get.keplercrew.com/install.sh | sh
 The installer reuses the stored license key from the previous install. To force a
 reinstall even when already on the latest version, set `KEPLER_FORCE=1`.
 
+## Licence terms
+
+After your licence key is checked, and before anything is downloaded, the installer shows the
+[KeplerCrew Licence Terms v1.0](https://get.keplercrew.com/terms/v1/) of AICHARGE LABS PRIVATE LIMITED.
+Type `I AGREE` to accept, or `V` to read the full text in the terminal. Any other answer stops the
+install and nothing is installed. For unattended installs set `KEPLER_ACCEPT_TERMS=v1`.
+
+The acceptance is saved next to your key in `licenses/terms-acceptance.json` and recorded with
+AiChargeLabs. Updates do not ask again until the terms change.
+
 ## Options (environment variables)
 
 | Variable | Effect |
@@ -87,6 +97,7 @@ reinstall even when already on the latest version, set `KEPLER_FORCE=1`.
 | `KEPLER_DRY_RUN=1` | Resolve and print the release without downloading |
 | `KEPLER_INSTALL_DIR` | Install directory (default: `%LOCALAPPDATA%\Programs\KeplerCrew` on Windows, `~/.local/share/keplercrew` on Unix) |
 | `KEPLER_NO_LAUNCH=1` | Install without launching |
+| `KEPLER_ACCEPT_TERMS=v1` | Accept the [KeplerCrew Licence Terms v1.0](https://get.keplercrew.com/terms/v1/) without a prompt (unattended installs) |
 | `KEPLER_FORCE=1` | Reinstall even when already on the resolved version |
 | `KEPLER_FORCE_RUNNING=1` | Update or uninstall even while runs are live |
 

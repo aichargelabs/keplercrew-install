@@ -9,6 +9,7 @@
 #   KEPLER_ACCEPT_STABLE set to 1 to install stable without asking when the license has no beta access
 #   KEPLER_INSTALL_DIR  optional install directory (default: %LOCALAPPDATA%\Programs\KeplerCrew)
 #   KEPLER_NO_LAUNCH    set to 1 to skip launching after install
+#   KEPLER_ACCEPT_TERMS set to v1 to accept the KeplerCrew Licence Terms without a prompt
 #   KEPLER_FORCE        set to 1 to reinstall even when already on the resolved version
 # Security: SAC/Code Integrity state is read only; no firewall or Windows
 #   security policy is changed. SAC-enabled machines install signed bundles only.
@@ -249,6 +250,167 @@ function Compare-KeplerVersion {
     return 0
 }
 
+# Licence terms: the customer accepts the KeplerCrew Licence Terms v1.0 right
+# after the licence is validated and before anything is downloaded.
+function Get-KeplerTermsInfo {
+    return @{
+        Version   = '1.0'
+        Sha256    = '40ed07c80dbc02603e99136cee2dee1fa4adfc7fd300ca27124c98b259e52ac1'
+        PageUrl   = 'https://get.keplercrew.com/terms/v1/'
+        TextUrl   = 'https://get.keplercrew.com/terms/v1.txt'
+        RecordUrl = 'https://admin.aichargelabs.com/api/metering/terms-acceptance'
+    }
+}
+
+function Get-KeplerDeviceId {
+    # A one-way hash of the Windows machine id; the raw id never leaves the machine.
+    try {
+        $guid = [string](Get-ItemPropertyValue -Path 'HKLM:\SOFTWARE\Microsoft\Cryptography' -Name 'MachineGuid' -ErrorAction Stop)
+        if ([string]::IsNullOrWhiteSpace($guid)) { return 'unknown' }
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $bytes = $sha.ComputeHash([Text.Encoding]::UTF8.GetBytes('keplercrew-device:' + $guid.Trim().ToLowerInvariant())) }
+        finally { $sha.Dispose() }
+        return (($bytes | ForEach-Object { $_.ToString('x2') }) -join '')
+    }
+    catch { return 'unknown' }
+}
+
+function Read-KeplerTermsRecord {
+    param([string]$Path)
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    try { return (Get-Content -LiteralPath $Path -Raw | ConvertFrom-Json) }
+    catch { return $null }
+}
+
+function Test-KeplerTermsRecordCurrent {
+    # True only for an acceptance of these exact terms under this licence.
+    param($Record, [string]$LicenseId)
+    if ($null -eq $Record -or [string]::IsNullOrWhiteSpace($LicenseId)) { return $false }
+    $terms = Get-KeplerTermsInfo
+    return (([string]$Record.terms_version -ceq $terms.Version) -and
+        ([string]$Record.terms_sha256 -ceq $terms.Sha256) -and
+        ([string]$Record.license_id -ceq $LicenseId))
+}
+
+function Show-KeplerTermsSummary {
+    $terms = Get-KeplerTermsInfo
+    Write-Host ''
+    Write-Host '------------------------------------------------------------------------'
+    Write-Host (' KeplerCrew Licence Terms v' + $terms.Version + '  -  AICHARGE LABS PRIVATE LIMITED')
+    Write-Host '------------------------------------------------------------------------'
+    Write-Host ' - Licensed to you, not sold. Keep your key private. No sharing or resale.'
+    Write-Host ' - No copying, reverse engineering or bypassing licence controls.'
+    Write-Host ' - KeplerCrew can change files and run commands where you allow it.'
+    Write-Host '   Use version control and backups. Review all output before use.'
+    Write-Host ' - You own what you build. AI output can be wrong; you check it.'
+    Write-Host ' - You pay for any AI or third-party service you connect.'
+    Write-Host ' - Provided "as is". Our liability is capped at fees paid in 12 months.'
+    Write-Host ' - Indian law. Arbitration in Chennai.'
+    Write-Host ''
+    Write-Host (' Full terms: ' + $terms.PageUrl)
+    Write-Host '------------------------------------------------------------------------'
+}
+
+function Show-KeplerTermsFullText {
+    # Prints the exact terms text, but only when it matches the pinned hash.
+    $terms = Get-KeplerTermsInfo
+    try {
+        $client = New-Object Net.WebClient
+        $client.Proxy = [Net.WebRequest]::GetSystemWebProxy()
+        $client.Proxy.Credentials = [Net.CredentialCache]::DefaultCredentials
+        $bytes = $client.DownloadData($terms.TextUrl)
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $hash = (($sha.ComputeHash($bytes) | ForEach-Object { $_.ToString('x2') }) -join '') }
+        finally { $sha.Dispose() }
+        if ($hash -ceq $terms.Sha256) {
+            Write-Host ''
+            Write-Host ([Text.Encoding]::ASCII.GetString($bytes))
+            return
+        }
+        Write-Host ('The terms text did not match the expected version. Read it at ' + $terms.PageUrl)
+    }
+    catch {
+        Write-Host ('Could not load the full terms here. Read them at ' + $terms.PageUrl)
+    }
+}
+
+function Get-KeplerTermsDecision {
+    # Returns how the terms were accepted, or throws so that nothing is installed.
+    # $Reader returns one typed line; $Viewer shows the full terms. Tests inject both.
+    param([string]$EnvValue, [bool]$Interactive, [scriptblock]$Reader, [scriptblock]$Viewer)
+    $terms = Get-KeplerTermsInfo
+    if (-not [string]::IsNullOrWhiteSpace($EnvValue)) {
+        if ($EnvValue.Trim() -ieq 'v1') { return 'KEPLER_ACCEPT_TERMS=v1' }
+        throw ('KEPLER_ACCEPT_TERMS is "' + $EnvValue.Trim() + '" but the current terms are v1. Read them at ' +
+            $terms.PageUrl + ' and set KEPLER_ACCEPT_TERMS=v1 to accept. Nothing was installed (error TERMS-VERSION).')
+    }
+    if (-not $Interactive) {
+        throw ('The KeplerCrew Licence Terms v' + $terms.Version + ' must be accepted before installing. Read them at ' +
+            $terms.PageUrl + ' and set KEPLER_ACCEPT_TERMS=v1 to accept them. Nothing was installed (error TERMS-REQUIRED).')
+    }
+    for ($attempt = 0; $attempt -lt 5; $attempt++) {
+        $answer = (([string](& $Reader)).Trim() -replace '\s+', ' ')
+        if ($answer -ieq 'I AGREE') { return 'I AGREE' }
+        if ($answer -ieq 'V' -or $answer -ieq 'VIEW') {
+            if ($null -ne $Viewer) { & $Viewer }
+            continue
+        }
+        break
+    }
+    throw ('You did not accept the KeplerCrew Licence Terms v' + $terms.Version +
+        '. Nothing was installed (error TERMS-DECLINED).')
+}
+
+function New-KeplerTermsRecord {
+    param([string]$LicenseId, [string]$DeviceId, [string]$AcceptedText, [string]$Channel)
+    $terms = Get-KeplerTermsInfo
+    return [pscustomobject][ordered]@{
+        terms_version   = $terms.Version
+        terms_sha256    = $terms.Sha256
+        terms_url       = $terms.PageUrl
+        license_id      = $LicenseId
+        device_id       = $DeviceId
+        accepted_text   = $AcceptedText
+        accepted_at     = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        installer       = 'install.ps1'
+        channel         = $Channel
+        recorded_remote = $false
+    }
+}
+
+function Write-KeplerTermsRecord {
+    param([string]$Path, $Record)
+    try {
+        New-Item -ItemType Directory -Path (Split-Path $Path -Parent) -Force | Out-Null
+        Set-Content -LiteralPath $Path -Value ($Record | ConvertTo-Json) -Encoding ascii
+    }
+    catch {
+        Write-Host ('Could not save the terms acceptance on this machine: ' + $_.Exception.Message)
+    }
+}
+
+function Send-KeplerTermsRecord {
+    # Records the acceptance with AiChargeLabs. A failure never blocks the install.
+    param($Record, [string]$Key)
+    $terms = Get-KeplerTermsInfo
+    try {
+        $body = [ordered]@{
+            license_id    = [string]$Record.license_id
+            terms_version = [string]$Record.terms_version
+            terms_sha256  = [string]$Record.terms_sha256
+            device_id     = [string]$Record.device_id
+            accepted_text = [string]$Record.accepted_text
+            accepted_at   = [string]$Record.accepted_at
+            installer     = [string]$Record.installer
+            channel       = [string]$Record.channel
+        } | ConvertTo-Json -Compress
+        $null = Invoke-RestMethod -Method Post -Uri $terms.RecordUrl -ContentType 'application/json' `
+            -Headers @{ Authorization = ('License ' + $Key) } -Body $body -TimeoutSec 15
+        return $true
+    }
+    catch { return $false }
+}
+
 function Install-KeplerCrew {
     $script:pinnedBundleError = $null
     $ErrorActionPreference = 'Stop'
@@ -376,6 +538,36 @@ function Install-KeplerCrew {
             throw ('License is not valid (' + $code + '). Contact support@aichargelabs.com.')
         }
         Write-Host 'License OK.'
+        # 2b. Licence terms: accepted before anything is downloaded. A decline
+        #     stops here and nothing is installed.
+        $licenseId = [string]$validation.data.id
+        $termsFile = Join-Path $installDir 'licenses\terms-acceptance.json'
+        $termsRecord = Read-KeplerTermsRecord -Path $termsFile
+        if (Test-KeplerTermsRecordCurrent -Record $termsRecord -LicenseId $licenseId) {
+            Write-Host ('KeplerCrew Licence Terms v' + $termsRecord.terms_version + ' already accepted (' + $termsRecord.accepted_at + ').')
+        }
+        else {
+            Show-KeplerTermsSummary
+            $acceptedText = Get-KeplerTermsDecision -EnvValue $env:KEPLER_ACCEPT_TERMS `
+                -Interactive (-not [Console]::IsInputRedirected) `
+                -Reader { Read-Host 'Type I AGREE to accept, V to read the full terms, anything else to cancel' } `
+                -Viewer { Show-KeplerTermsFullText }
+            $termsRecord = New-KeplerTermsRecord -LicenseId $licenseId -DeviceId (Get-KeplerDeviceId) `
+                -AcceptedText $acceptedText -Channel 'beta'
+            Write-Host ('Terms accepted (' + $acceptedText + ').')
+        }
+        if ($env:KEPLER_DRY_RUN -eq '1') {
+            Write-Host 'Dry run: the terms acceptance is not recorded.'
+        }
+        elseif (-not [bool]$termsRecord.recorded_remote) {
+            if (Send-KeplerTermsRecord -Record $termsRecord -Key $key) {
+                $termsRecord.recorded_remote = $true
+            }
+            else {
+                Write-Host 'Could not record the terms acceptance with AiChargeLabs right now. It is kept on this machine and sent on the next run.'
+            }
+            Write-KeplerTermsRecord -Path $termsFile -Record $termsRecord
+        }
 
         # 3. Resolve the release (latest published stable or beta, or KEPLER_VERSION).
         #    Three different things can go wrong here and they need three different
@@ -797,6 +989,9 @@ function Install-KeplerCrew {
         # account and writes an empty principal, locking the file out of future updates.
         icacls $licenseFile /inheritance:r `
             /grant:r ([Security.Principal.WindowsIdentity]::GetCurrent().Name + ':(R,W)') | Out-Null
+
+        # The folder swap replaced licenses\, so keep the terms acceptance next to the key.
+        Write-KeplerTermsRecord -Path (Join-Path $licenseDir 'terms-acceptance.json') -Record $termsRecord
 
         Write-Host ('KeplerCrew ' + $version + ' installed.')
 

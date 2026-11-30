@@ -196,6 +196,62 @@ foreach ($docFile in (Get-ChildItem -LiteralPath $repoRoot -File |
 $publishedOneLiners = @($oneLinerPattern.Matches(
     [IO.File]::ReadAllText((Join-Path $repoRoot 'README.md')))).Count
 
+# Licence terms gate: accepted after the licence check, before any download.
+$termsInfo = Get-KeplerTermsInfo
+$termsFile = Join-Path $PSScriptRoot '..\terms\v1.txt'
+$termsPinned = $false
+if (Test-Path -LiteralPath $termsFile) {
+    $termsSha = [Security.Cryptography.SHA256]::Create()
+    $termsHash = (($termsSha.ComputeHash([IO.File]::ReadAllBytes((Resolve-Path -LiteralPath $termsFile).Path)) | ForEach-Object { $_.ToString('x2') }) -join '')
+    $termsSha.Dispose()
+    $termsPinned = ($termsHash -ceq $termsInfo.Sha256)
+}
+$licenceOkAt = $text.IndexOf("Write-Host 'License OK.'")
+$termsGateAt = $text.IndexOf('Get-KeplerTermsDecision -EnvValue')
+$catalogAt = $text.IndexOf("/releases?limit=50")
+$termsOrdered = ($licenceOkAt -gt 0) -and ($termsGateAt -gt $licenceOkAt) -and ($catalogAt -gt $termsGateAt)
+
+function Test-TermsThrows([scriptblock]$Block, [string]$Code) {
+    try { & $Block; return $false } catch { return ($_.Exception.Message -match [regex]::Escape($Code)) }
+}
+$script:viewed = 0
+$script:answers = @()
+$termsReader = { $next = $script:answers[0]; $script:answers = @($script:answers | Select-Object -Skip 1); $next }
+$termsViewer = { $script:viewed++ }
+$termsDecision = $true
+if ((Get-KeplerTermsDecision -EnvValue 'v1' -Interactive $false -Reader $termsReader -Viewer $termsViewer) -cne 'KEPLER_ACCEPT_TERMS=v1') { $termsDecision = $false }
+if ((Get-KeplerTermsDecision -EnvValue ' V1 ' -Interactive $false -Reader $termsReader -Viewer $termsViewer) -cne 'KEPLER_ACCEPT_TERMS=v1') { $termsDecision = $false }
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue 'v2' -Interactive $true -Reader $termsReader -Viewer $termsViewer } 'TERMS-VERSION')) { $termsDecision = $false }
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue '' -Interactive $false -Reader $termsReader -Viewer $termsViewer } 'TERMS-REQUIRED')) { $termsDecision = $false }
+$script:answers = @('i  agree')
+if ((Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer) -cne 'I AGREE') { $termsDecision = $false }
+$script:answers = @('no')
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer } 'TERMS-DECLINED')) { $termsDecision = $false }
+$script:answers = @('')
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer } 'TERMS-DECLINED')) { $termsDecision = $false }
+$script:answers = @('yes')
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer } 'TERMS-DECLINED')) { $termsDecision = $false }
+$script:viewed = 0
+$script:answers = @('V', 'I AGREE')
+if ((Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer) -cne 'I AGREE' -or $script:viewed -ne 1) { $termsDecision = $false }
+$script:answers = @('v', 'v', 'v', 'v', 'v', 'I AGREE')
+if (-not (Test-TermsThrows { Get-KeplerTermsDecision -EnvValue '' -Interactive $true -Reader $termsReader -Viewer $termsViewer } 'TERMS-DECLINED')) { $termsDecision = $false }
+
+$termsRecordSample = New-KeplerTermsRecord -LicenseId 'lic-1' -DeviceId 'unknown' -AcceptedText 'I AGREE' -Channel 'stable'
+$termsRecordBehavior = (Test-KeplerTermsRecordCurrent -Record $termsRecordSample -LicenseId 'lic-1') -and
+    -not (Test-KeplerTermsRecordCurrent -Record $termsRecordSample -LicenseId 'lic-2') -and
+    -not (Test-KeplerTermsRecordCurrent -Record $null -LicenseId 'lic-1') -and
+    -not (Test-KeplerTermsRecordCurrent -Record $termsRecordSample -LicenseId '') -and
+    ($termsRecordSample.accepted_at -match '^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$') -and
+    ($termsRecordSample.recorded_remote -eq $false)
+$staleRecord = $termsRecordSample.PSObject.Copy()
+$staleRecord.terms_sha256 = ('0' * 64)
+$termsRecordBehavior = $termsRecordBehavior -and -not (Test-KeplerTermsRecordCurrent -Record $staleRecord -LicenseId 'lic-1')
+$deviceId = Get-KeplerDeviceId
+$termsDeviceBehavior = ($deviceId -ceq 'unknown') -or ($deviceId -match '^[0-9a-f]{64}$')
+$termsRecordKeptAfterSwap = ($text -match "Write-KeplerTermsRecord -Path \(Join-Path \`$licenseDir 'terms-acceptance\.json'\)")
+$termsSendNeverThrows = ($text -match '(?s)function Send-KeplerTermsRecord.*?catch \{ return \$false \}')
+
 $checks = [ordered]@{
     ParserClean = $true
     AuthenticodeGate = $hiddenSignatureBehavior
@@ -215,6 +271,13 @@ $checks = [ordered]@{
     OneLinersNeverLoadUserProfile = ($profileFailures.Count -eq 0)
     OneLinersQuoteStripSafe = ($pipeFailures.Count -eq 0)
     OneLinersDocumented = ($publishedOneLiners -ge 1)
+    TermsTextPinned = $termsPinned
+    TermsGateAfterLicenceBeforeDownload = $termsOrdered
+    TermsDecisionRules = $termsDecision
+    TermsRecordRules = $termsRecordBehavior
+    TermsDeviceIdHashed = $termsDeviceBehavior
+    TermsRecordKeptAfterSwap = $termsRecordKeptAfterSwap
+    TermsRecordFailureNeverBlocks = $termsSendNeverThrows
 }
 
 $failed = @($checks.GetEnumerator() | Where-Object { -not $_.Value })
