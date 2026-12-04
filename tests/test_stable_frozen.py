@@ -20,8 +20,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # 2026-12-04: the progress file is replaced with Move-Item plus retries; File.Replace
 # with a $null backup name always failed on Windows PowerShell, so only the first
 # stage was ever written; release logic unchanged.
+# 2026-12-04: the folder swap steps out of the install folder, falls back to moving
+# the contents when the folder itself cannot be renamed, starts the old version
+# again when the swap fails, and returns exit 1 to the in-app updater.
 FROZEN_SHA256 = {
-    "install.ps1": "23a7379042600753b56bbe2d88235412a312dd4d6408d379d34c429d0dd03da1",
+    "install.ps1": "012fa2b48ff6cb13f722ed433deb263f7c74b7481d1157833422144ac4b794f0",
     "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
 }
 

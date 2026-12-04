@@ -931,6 +931,15 @@ function Install-KeplerCrew {
         $oldDir = $installDir + '.old'
         $tempDir = Join-Path $installParent 'keplercrew-old-temp'
         $swapSucceeded = $false
+        # Windows will not rename a folder that any process is standing in. Step
+        # out of the install folder first (the in-app updater starts here).
+        try {
+            $here = (Get-Location).ProviderPath
+            if ($here -and $here.TrimEnd('\').StartsWith($installDir.TrimEnd('\'), [StringComparison]::OrdinalIgnoreCase)) {
+                Set-Location -LiteralPath $installParent
+            }
+        }
+        catch { }
         try {
             if (Test-Path -LiteralPath $installDir) {
                 if (Test-Path -LiteralPath $oldDir) {
@@ -943,10 +952,66 @@ function Install-KeplerCrew {
             $swapSucceeded = $true
         }
         catch {
-            # Swap failed - leave .old in place for manual recovery
-            Write-Host ('Swap failed: ' + $_.Exception.Message)
-            Write-Host ('Staging directory left at: ' + $stagingDir)
-            throw ('Installation failed during swap. Please check the directories manually.')
+            $renameError = $_.Exception.Message
+            # Another process (a terminal left in the folder, the updater that
+            # started this run) still stands in the install folder, so the folder
+            # itself cannot be renamed. Its contents can: move the old files out
+            # and the new files in, and put the old ones back if that fails.
+            $contentsSwapped = $false
+            if ((Test-Path -LiteralPath $installDir) -and (Test-Path -LiteralPath $stagingDir)) {
+                try {
+                    if (Test-Path -LiteralPath $oldDir) {
+                        Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction Stop
+                    }
+                    New-Item -ItemType Directory -Path $oldDir -Force | Out-Null
+                    foreach ($item in (Get-ChildItem -LiteralPath $installDir -Force)) {
+                        Move-Item -LiteralPath $item.FullName -Destination (Join-Path $oldDir $item.Name) -Force -ErrorAction Stop
+                    }
+                    foreach ($item in (Get-ChildItem -LiteralPath $stagingDir -Force)) {
+                        Move-Item -LiteralPath $item.FullName -Destination (Join-Path $installDir $item.Name) -Force -ErrorAction Stop
+                    }
+                    Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
+                    $contentsSwapped = $true
+                }
+                catch {
+                    $renameError = $renameError + ' | ' + $_.Exception.Message
+                    # Put the old version back exactly as it was.
+                    if (Test-Path -LiteralPath $oldDir) {
+                        foreach ($item in (Get-ChildItem -LiteralPath $oldDir -Force)) {
+                            $back = Join-Path $installDir $item.Name
+                            try {
+                                if (Test-Path -LiteralPath $back) {
+                                    Remove-Item -LiteralPath $back -Recurse -Force -ErrorAction Stop
+                                }
+                                Move-Item -LiteralPath $item.FullName -Destination $back -Force -ErrorAction Stop
+                            }
+                            catch { }
+                        }
+                        if (-not (Get-ChildItem -LiteralPath $oldDir -Force)) {
+                            Remove-Item -LiteralPath $oldDir -Force -ErrorAction SilentlyContinue
+                        }
+                    }
+                }
+            }
+            if ($contentsSwapped) {
+                $swapSucceeded = $true
+            }
+            else {
+                # Swap failed - the old version stays in place
+                Write-Host ('Swap failed: ' + $renameError)
+                Write-Host ('Staging directory left at: ' + $stagingDir)
+                # The running KeplerCrew was stopped for this update: start the
+                # version that is still installed, so the app is not left down.
+                $oldRun = Join-Path $installDir 'run.ps1'
+                if ($running -and (Test-Path -LiteralPath $oldRun) -and ($env:KEPLER_NO_LAUNCH -ne '1')) {
+                    try {
+                        Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $oldRun + '"') -WorkingDirectory $installParent
+                        Write-Host 'The installed version was started again.'
+                    }
+                    catch { }
+                }
+                throw ('Installation failed during swap (error SWAP-FAILED). Close any terminal or program that is open in the KeplerCrew folder and try again.')
+            }
         }
 
         # Clean up .old on success
@@ -1040,6 +1105,9 @@ function Install-KeplerCrew {
         $host.UI.WriteErrorLine('')
         $host.UI.WriteErrorLine('Please try again or contact support@aichargelabs.com')
         $host.UI.WriteErrorLine('')
+        # Run as a file (the in-app updater does this) there is no customer
+        # console to keep open, and the caller needs the exit code.
+        if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) { exit 1 }
         return
     }
 }

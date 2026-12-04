@@ -597,3 +597,23 @@ class ProgressReplaceOnWindowsTest(unittest.TestCase):
             text = (ROOT / name).read_text(encoding="utf-8")
             self.assertNotIn("[System.IO.File]::Replace(", text, name)
             self.assertIn("Move-Item -LiteralPath $tmp -Destination $path -Force", text, name)
+
+
+class SwapSurvivesAFolderInUseTest(unittest.TestCase):
+    """The in-app updater starts the installer from inside the install folder,
+    and Windows will not rename a folder a process is standing in. Found on a
+    real update: the app was stopped, the swap failed, the app stayed down."""
+
+    def test_ps1_steps_out_and_falls_back_to_moving_the_contents(self):
+        for name in PS1_SCRIPTS:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("Set-Location -LiteralPath $installParent", text, name)
+            self.assertIn("$contentsSwapped = $true", text, name)
+            self.assertIn("Put the old version back exactly as it was.", text, name)
+
+    def test_ps1_failed_swap_restarts_the_old_version_and_reports_it(self):
+        for name in PS1_SCRIPTS:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("The installed version was started again.", text, name)
+            self.assertIn("(error SWAP-FAILED)", text, name)
+            self.assertIn("if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) { exit 1 }", text, name)
