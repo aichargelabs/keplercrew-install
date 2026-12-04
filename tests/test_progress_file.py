@@ -554,7 +554,7 @@ class ProgressFileTest(unittest.TestCase):
             with self.subTest(installer=name):
                 text = (ROOT / name).read_text()
                 self.assertIn("'.tmp.' + $PID", text)
-                self.assertIn("[System.IO.File]::Replace($tmp, $path, $null)", text)
+                self.assertIn("Move-Item -LiteralPath $tmp -Destination $path -Force", text)
 
     def test_powershell_installers_silence_the_progress_bar_before_the_download(self):
         for name in PS1_SCRIPTS:
@@ -585,3 +585,15 @@ class ProgressFileTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ProgressReplaceOnWindowsTest(unittest.TestCase):
+    """File.Replace with a $null backup name fails on Windows PowerShell (the
+    $null becomes an empty string), which left every stage after the first
+    unwritten. The writer must replace the file with Move-Item -Force."""
+
+    def test_ps1_never_uses_file_replace(self):
+        for name in PS1_SCRIPTS:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertNotIn("[System.IO.File]::Replace(", text, name)
+            self.assertIn("Move-Item -LiteralPath $tmp -Destination $path -Force", text, name)

@@ -428,12 +428,16 @@ function Write-KeplerProgress {
         # UTF-8 without a BOM: the reader is a JSON parser, a BOM would break it.
         $utf8 = New-Object System.Text.UTF8Encoding($false)
         [System.IO.File]::WriteAllText($tmp, $json, $utf8)
-        if (Test-Path -LiteralPath $path) {
-            [System.IO.File]::Replace($tmp, $path, $null)
+        # Move-Item -Force replaces the old file. The app reads this file every
+        # couple of seconds, so a replace can be refused for a moment: try again.
+        for ($try = 0; $try -lt 5; $try++) {
+            try {
+                Move-Item -LiteralPath $tmp -Destination $path -Force -ErrorAction Stop
+                break
+            }
+            catch { Start-Sleep -Milliseconds 100 }
         }
-        else {
-            Move-Item -LiteralPath $tmp -Destination $path -Force
-        }
+        if (Test-Path -LiteralPath $tmp) { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue }
     }
     catch { }
 }

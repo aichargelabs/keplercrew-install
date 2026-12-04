@@ -17,8 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # per install stage, written atomically; release logic unchanged.
 # 2026-12-04: the artifact size for the progress file comes from the "filesize"
 # field of the artifact metadata (older answers say "size"); release logic unchanged.
+# 2026-12-04: the progress file is replaced with Move-Item plus retries; File.Replace
+# with a $null backup name always failed on Windows PowerShell, so only the first
+# stage was ever written; release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "6ec60dd1c96862432d551457b8b6c34164edee13b5a572a1fc9e87929ada438d",
+    "install.ps1": "23a7379042600753b56bbe2d88235412a312dd4d6408d379d34c429d0dd03da1",
     "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
 }
 
