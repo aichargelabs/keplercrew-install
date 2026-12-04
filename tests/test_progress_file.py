@@ -111,10 +111,15 @@ elif "/artifacts/" in url:
     if release_id in json.loads(os.environ["FAKE_BUNDLES"]):
         with open(headers, "w", encoding="utf-8") as handle:
             handle.write("HTTP/1.1 303 See Other\r\nLocation: https://example.invalid/bundle\r\n\r\n")
-        meta = {"data": {"attributes": {
-            "checksum": os.environ["FAKE_CHECKSUM"],
-            "size": int(os.environ["FAKE_SIZE"]),
-        }}}
+        # The licence server names the artifact size "filesize"; older answers
+        # say "size". FAKE_SIZE_FIELD picks which one the answer carries.
+        size_field = os.environ.get("FAKE_SIZE_FIELD", "filesize")
+        attributes = {"checksum": os.environ["FAKE_CHECKSUM"]}
+        if size_field == "filesize":
+            attributes["filesize"] = int(os.environ["FAKE_SIZE"])
+        elif size_field == "size":
+            attributes["size"] = int(os.environ["FAKE_SIZE"])
+        meta = {"data": {"attributes": attributes}}
         with open(out, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(meta, separators=(",", ":")))
     else:
@@ -245,7 +250,8 @@ def release(version, channel):
 
 
 class ProgressFileTest(unittest.TestCase):
-    def run_installer(self, script, version, channel, with_progress=True, installed_version=""):
+    def run_installer(self, script, version, channel, with_progress=True, installed_version="",
+                      size_field="filesize"):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         root = Path(tmp)
@@ -299,6 +305,7 @@ class ProgressFileTest(unittest.TestCase):
             FAKE_BUNDLES=json.dumps(["rid-" + version.replace(".", "-")]),
             FAKE_CHECKSUM=checksum,
             FAKE_SIZE=str(len(bundle)),
+            FAKE_SIZE_FIELD=size_field,
             FAKE_BUNDLE_B64=base64.b64encode(bundle).decode("ascii"),
             FAKE_STAGE_LOG=str(stage_log),
             FAKE_PROGRESS_FILE=str(progress),
@@ -440,21 +447,49 @@ class ProgressFileTest(unittest.TestCase):
                         self.assertNotIn("archive", record)
                         self.assertNotIn("total_bytes", record)
 
+    def downloading_record(self, run):
+        records = [
+            json.loads(entry["content"])
+            for entry in run["entries"]
+            if entry.get("content", "").strip()
+        ]
+        downloading = [r for r in records if r["stage"] == "downloading"]
+        self.assertTrue(downloading)
+        return downloading[0]
+
     def test_downloading_stage_carries_the_archive_and_the_artifact_size(self):
         for script, version, channel in SCRIPT_CASES:
             with self.subTest(script=script):
                 run = self.run_installer(script, version, channel)
-                records = [
-                    json.loads(entry["content"])
-                    for entry in run["entries"]
-                    if entry.get("content", "").strip()
-                ]
-                downloading = [r for r in records if r["stage"] == "downloading"]
-                self.assertTrue(downloading)
-                record = downloading[0]
+                record = self.downloading_record(run)
                 self.assertEqual(record["total_bytes"], run["size"])
                 self.assertTrue(record["archive"].endswith(".tar.gz"))
                 self.assertEqual(record["version"], version)
+
+    def test_downloading_stage_reads_the_license_server_filesize_field(self):
+        # The licence server names the artifact size "filesize".
+        for script, version, channel in SCRIPT_CASES:
+            with self.subTest(script=script):
+                run = self.run_installer(script, version, channel, size_field="filesize")
+                record = self.downloading_record(run)
+                self.assertEqual(record["total_bytes"], run["size"])
+
+    def test_downloading_stage_falls_back_to_the_old_size_field(self):
+        # Older answers say "size".
+        for script, version, channel in SCRIPT_CASES:
+            with self.subTest(script=script):
+                run = self.run_installer(script, version, channel, size_field="size")
+                record = self.downloading_record(run)
+                self.assertEqual(record["total_bytes"], run["size"])
+
+    def test_downloading_stage_reports_zero_when_the_metadata_has_no_size(self):
+        # An answer without any size is unknown, not a wrong number.
+        for script, version, channel in SCRIPT_CASES:
+            with self.subTest(script=script):
+                run = self.run_installer(script, version, channel, size_field="none")
+                record = self.downloading_record(run)
+                self.assertEqual(record["total_bytes"], 0)
+                self.assertTrue(record["archive"].endswith(".tar.gz"))
 
     def test_progress_file_never_holds_the_license_key(self):
         for script, version, channel in SCRIPT_CASES:
@@ -516,6 +551,26 @@ class ProgressFileTest(unittest.TestCase):
             with self.subTest(installer=name):
                 text = (ROOT / name).read_text()
                 self.assertIn("$ProgressPreference = 'SilentlyContinue'", text)
+
+    def test_shell_installers_read_the_filesize_field_before_the_size_field(self):
+        # The licence server names the artifact size "filesize". The quoted key
+        # keeps "filesize" from being read as "size", so the two tries are
+        # separate and "filesize" is tried first.
+        for name in SHELL_SCRIPTS:
+            with self.subTest(installer=name):
+                text = (ROOT / name).read_text()
+                filesize_at = text.index('"filesize":')
+                size_at = text.index('"size":')
+                self.assertLess(filesize_at, size_at)
+
+    def test_powershell_installers_read_the_filesize_field_before_the_size_field(self):
+        for name in PS1_SCRIPTS:
+            with self.subTest(installer=name):
+                text = (ROOT / name).read_text()
+                block_at = text.index("$artifactBytes = 0")
+                filesize_at = text.index("$meta.data.attributes.filesize", block_at)
+                size_at = text.index("$meta.data.attributes.size", block_at)
+                self.assertLess(filesize_at, size_at)
 
 
 if __name__ == "__main__":

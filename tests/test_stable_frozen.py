@@ -15,9 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # release logic unchanged.
 # 2026-12-04: in-app update progress file (KEPLER_PROGRESS_FILE): one JSON object
 # per install stage, written atomically; release logic unchanged.
+# 2026-12-04: the artifact size for the progress file comes from the "filesize"
+# field of the artifact metadata (older answers say "size"); release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "6a43ce3306dd0116dff8d21f038eb911a3ba57dfb899f8f2266d0b1160fb6ba0",
-    "install.sh": "fc81cccc472c6251bda708f43892476ccb2b146373d1f89720b3f07c50148098",
+    "install.ps1": "6ec60dd1c96862432d551457b8b6c34164edee13b5a572a1fc9e87929ada438d",
+    "install.sh": "51641cb94c57c472ab9568b846ca2aad38e6fd2031c9742893bd9430aa8d5bd2",
 }
 
 

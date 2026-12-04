@@ -831,8 +831,20 @@ function Install-KeplerCrew {
 
             # Free-space check: need 2.5x artifact size free
             $artifactSize = [long]$meta.data.attributes.size
-            # The artifact size comes from the same metadata answer (0 when it is absent).
-            $artifactBytes = $artifactSize
+            # The artifact size for the progress file comes from the same metadata
+            # answer. The licence server names it "filesize"; older answers say
+            # "size". A missing or unreadable size means 0 (unknown).
+            $artifactBytes = 0
+            $parsedBytes = [long]0
+            if ([long]::TryParse([string]$meta.data.attributes.filesize, [ref]$parsedBytes) -and $parsedBytes -gt 0) {
+                $artifactBytes = $parsedBytes
+            }
+            else {
+                $parsedBytes = [long]0
+                if ([long]::TryParse([string]$meta.data.attributes.size, [ref]$parsedBytes) -and $parsedBytes -gt 0) {
+                    $artifactBytes = $parsedBytes
+                }
+            }
             $installDrive = (Split-Path $installDir -Qualifier)
             $freeBytes = (Get-PSDrive -Name $installDrive.TrimEnd(':')).Free
             if ($artifactSize * 2.5 -gt $freeBytes) {
