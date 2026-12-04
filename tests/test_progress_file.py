@@ -632,3 +632,15 @@ class OldLauncherFinishesFirstTest(unittest.TestCase):
             self.assertIn("'(run|assistant-start|voice-start)\\.ps1'", text, name)
             self.assertIn("$launcherDeadline = (Get-Date).AddSeconds(30)", text, name)
             self.assertLess(text.index("$launcherDeadline"), text.index("# 10. Launch, then verify"), name)
+
+
+class NewVersionStartsWithACleanEnvironmentTest(unittest.TestCase):
+    """Found on three real in-app updates: the files were swapped, then the new
+    backend exited with code -1 because it inherited the old backend's packed
+    runtime settings and looked for a folder that no longer existed."""
+
+    def test_ps1_clears_the_packed_app_settings_before_every_start(self):
+        for name in PS1_SCRIPTS:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("$_.Name -eq '_MEIPASS2' -or $_.Name -like '_PYI_*'", text, name)
+            self.assertEqual(text.count("Clear-KeplerPackedAppEnvironment"), 3, name)

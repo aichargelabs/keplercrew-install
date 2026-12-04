@@ -442,6 +442,17 @@ function Write-KeplerProgress {
     catch { }
 }
 
+function Clear-KeplerPackedAppEnvironment {
+    # The in-app updater runs this installer as a child of the running backend,
+    # a packed program that keeps private runtime settings in its environment
+    # (the folder it unpacked itself into). A backend started with those
+    # settings looks for the old, deleted folder and exits at once, so the new
+    # version must start without them.
+    foreach ($entry in @(Get-ChildItem Env: | Where-Object { $_.Name -eq '_MEIPASS2' -or $_.Name -like '_PYI_*' })) {
+        Remove-Item -LiteralPath ('Env:' + $entry.Name) -ErrorAction SilentlyContinue
+    }
+}
+
 function Install-KeplerCrew {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -1055,6 +1066,7 @@ function Install-KeplerCrew {
                 $oldRun = Join-Path $installDir 'run.ps1'
                 if ($running -and (Test-Path -LiteralPath $oldRun) -and ($env:KEPLER_NO_LAUNCH -ne '1')) {
                     try {
+                        Clear-KeplerPackedAppEnvironment
                         Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $oldRun + '"') -WorkingDirectory $installParent
                         Write-Host 'The installed version was started again.'
                     }
@@ -1128,6 +1140,7 @@ function Install-KeplerCrew {
         if ((Test-Path -LiteralPath $runScript) -and ($env:KEPLER_NO_LAUNCH -ne '1')) {
             Write-KeplerProgress -Stage 'starting' -Version $version -Detail 'starting KeplerCrew'
             Write-Host 'Starting KeplerCrew...'
+            Clear-KeplerPackedAppEnvironment
             $launchStartedAt = Get-Date
             Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $runScript + '"') -WorkingDirectory $installDir
             $healthyOn = Wait-KeplerLoopbackHealth
