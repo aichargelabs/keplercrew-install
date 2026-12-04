@@ -619,3 +619,16 @@ class SwapSurvivesAFolderInUseTest(unittest.TestCase):
             self.assertIn("The installed version was started again.", text, name)
             self.assertIn("(error SWAP-FAILED)", text, name)
             self.assertIn("if (-not [string]::IsNullOrWhiteSpace($PSCommandPath)) { exit 1 }", text, name)
+
+
+class OldLauncherFinishesFirstTest(unittest.TestCase):
+    """Found on a real update: the old run.ps1 was still in its exit cleanup
+    when the new version started, stopped the new model server through the
+    shared state file, and the new launcher died before starting the backend."""
+
+    def test_ps1_waits_for_the_old_launcher_before_the_new_start(self):
+        for name in PS1_SCRIPTS:
+            text = (ROOT / name).read_text(encoding="utf-8")
+            self.assertIn("'(run|assistant-start|voice-start)\\.ps1'", text, name)
+            self.assertIn("$launcherDeadline = (Get-Date).AddSeconds(30)", text, name)
+            self.assertLess(text.index("$launcherDeadline"), text.index("# 10. Launch, then verify"), name)

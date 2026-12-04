@@ -884,6 +884,27 @@ function Install-KeplerCrew {
             $running | Stop-Process -Force
             $running | Wait-Process -Timeout 10 -ErrorAction SilentlyContinue
             Start-Sleep -Milliseconds 500
+            # The launcher that started the old version (run.ps1 and its helper
+            # jobs) cleans up once its backend is gone: it stops the model servers
+            # written in the shared state files. Started too early, the new
+            # version loses its own model server to that cleanup and never comes
+            # up. Let the old launcher finish first; end it after 30 seconds.
+            $launcherDir = [regex]::Escape($installDir.TrimEnd('\'))
+            $oldLaunchers = @()
+            $launcherDeadline = (Get-Date).AddSeconds(30)
+            do {
+                $oldLaunchers = @(Get-CimInstance Win32_Process -ErrorAction SilentlyContinue |
+                    Where-Object {
+                        $_.ProcessId -ne $PID -and ($_.Name -in @('powershell.exe', 'pwsh.exe')) -and
+                        $_.CommandLine -and ($_.CommandLine -match $launcherDir) -and
+                        ($_.CommandLine -match '(run|assistant-start|voice-start)\.ps1')
+                    })
+                if ($oldLaunchers.Count -eq 0) { break }
+                Start-Sleep -Milliseconds 500
+            } while ((Get-Date) -lt $launcherDeadline)
+            foreach ($launcher in $oldLaunchers) {
+                try { Stop-Process -Id $launcher.ProcessId -Force -ErrorAction SilentlyContinue } catch { }
+            }
         }
 
         # 7. Extract to staging dir, validate, then atomic swap.

@@ -23,8 +23,10 @@ ROOT = Path(__file__).resolve().parents[1]
 # 2026-12-04: the folder swap steps out of the install folder, falls back to moving
 # the contents when the folder itself cannot be renamed, starts the old version
 # again when the swap fails, and returns exit 1 to the in-app updater.
+# 2026-12-04: the installer waits for the old launcher (run.ps1 and its helper jobs)
+# to finish its exit cleanup before it starts the new version.
 FROZEN_SHA256 = {
-    "install.ps1": "e626ee35522156319fd251e7f794fb693b1cc7376afe37f78c06f1009e010471",
+    "install.ps1": "6f9c7571ecef067e0da2482f46fc30588a9e606a1012559e014b20b07157726b",
     "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
 }
 
