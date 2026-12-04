@@ -114,11 +114,12 @@ elif "/artifacts/" in url:
         # The licence server names the artifact size "filesize"; older answers
         # say "size". FAKE_SIZE_FIELD picks which one the answer carries.
         size_field = os.environ.get("FAKE_SIZE_FIELD", "filesize")
+        size_value = str(os.environ["FAKE_SIZE"]) if os.environ.get("FAKE_SIZE_QUOTED") == "1" else int(os.environ["FAKE_SIZE"])
         attributes = {"checksum": os.environ["FAKE_CHECKSUM"]}
         if size_field == "filesize":
-            attributes["filesize"] = int(os.environ["FAKE_SIZE"])
+            attributes["filesize"] = size_value
         elif size_field == "size":
-            attributes["size"] = int(os.environ["FAKE_SIZE"])
+            attributes["size"] = size_value
         meta = {"data": {"attributes": attributes}}
         with open(out, "w", encoding="utf-8") as handle:
             handle.write(json.dumps(meta, separators=(",", ":")))
@@ -251,7 +252,7 @@ def release(version, channel):
 
 class ProgressFileTest(unittest.TestCase):
     def run_installer(self, script, version, channel, with_progress=True, installed_version="",
-                      size_field="filesize"):
+                      size_field="filesize", size_quoted=False):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         root = Path(tmp)
@@ -306,6 +307,7 @@ class ProgressFileTest(unittest.TestCase):
             FAKE_CHECKSUM=checksum,
             FAKE_SIZE=str(len(bundle)),
             FAKE_SIZE_FIELD=size_field,
+            FAKE_SIZE_QUOTED="1" if size_quoted else "0",
             FAKE_BUNDLE_B64=base64.b64encode(bundle).decode("ascii"),
             FAKE_STAGE_LOG=str(stage_log),
             FAKE_PROGRESS_FILE=str(progress),
@@ -481,6 +483,14 @@ class ProgressFileTest(unittest.TestCase):
                 run = self.run_installer(script, version, channel, size_field="size")
                 record = self.downloading_record(run)
                 self.assertEqual(record["total_bytes"], run["size"])
+
+    def test_downloading_stage_reads_quoted_numeric_sizes(self):
+        for script, version, channel in SCRIPT_CASES:
+            for size_field in ("filesize", "size"):
+                with self.subTest(script=script, size_field=size_field):
+                    run = self.run_installer(script, version, channel, size_field=size_field, size_quoted=True)
+                    record = self.downloading_record(run)
+                    self.assertEqual(record["total_bytes"], run["size"])
 
     def test_downloading_stage_reports_zero_when_the_metadata_has_no_size(self):
         # An answer without any size is unknown, not a wrong number.

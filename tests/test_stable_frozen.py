@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # field of the artifact metadata (older answers say "size"); release logic unchanged.
 FROZEN_SHA256 = {
     "install.ps1": "6ec60dd1c96862432d551457b8b6c34164edee13b5a572a1fc9e87929ada438d",
-    "install.sh": "51641cb94c57c472ab9568b846ca2aad38e6fd2031c9742893bd9430aa8d5bd2",
+    "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
 }
 
 

@@ -734,9 +734,9 @@ expected=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"checksum":"\([0-9A-Fa-f]*
 # The artifact size comes from the same metadata answer. The licence server
 # names it "filesize"; older answers say "size". The quoted key keeps
 # "filesize" from being read as "size". No size at all means 0 (unknown).
-artifact_bytes=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"filesize":\([0-9][0-9]*\).*/\1/p' | head -1)
+artifact_bytes=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"filesize":"\{0,1\}\([0-9][0-9]*\)"\{0,1\}.*/\1/p' | head -1)
 if [ -z "$artifact_bytes" ]; then
-    artifact_bytes=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"size":\([0-9][0-9]*\).*/\1/p' | head -1)
+    artifact_bytes=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"size":"\{0,1\}\([0-9][0-9]*\)"\{0,1\}.*/\1/p' | head -1)
 fi
 
 # Checksum fail-closed: empty/missing checksum is a hard error.
