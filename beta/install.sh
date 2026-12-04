@@ -12,6 +12,7 @@
 #   KEPLER_NO_LAUNCH    set to 1 to skip launching after install
 #   KEPLER_ACCEPT_TERMS set to v1 to accept the KeplerCrew Licence Terms without a prompt
 #   KEPLER_FORCE        set to 1 to reinstall even when already on the resolved version
+#   KEPLER_PROGRESS_FILE optional path of the progress file the in-app updater reads
 # Author: aichargelabs.
 
 set -eu
@@ -128,6 +129,49 @@ parse_json_field() {
     fi
 }
 
+# Progress reporting for the in-app update. With KEPLER_PROGRESS_FILE unset
+# nothing is written and nothing is printed, so the installer behaves exactly
+# as it did before. When it is set, one JSON object is written at every stage
+# (temporary file plus rename, so a reader never sees half an object) and the
+# app can show what the installer is doing. The license key is never part of
+# that object.
+PROGRESS_FILE="${KEPLER_PROGRESS_FILE:-}"
+
+# JSON string escaping: backslash, double quote and control characters.
+progress_escape() {
+    printf '%s' "$1" | sed -e 's/\\/\\\\/g' -e 's/"/\\"/g' | tr -d '[:cntrl:]'
+}
+
+# Write one progress object: stage, version, archive, total bytes, detail.
+# The archive and the total bytes belong to the downloading stage only.
+progress_write() {
+    [ -n "$PROGRESS_FILE" ] || return 0
+    progress_at=$(date -u +%Y-%m-%dT%H:%M:%SZ 2>/dev/null || true)
+    [ -n "$progress_at" ] || return 0
+    case "$4" in
+        ''|*[!0-9]*) progress_bytes=0 ;;
+        *) progress_bytes="$4" ;;
+    esac
+    progress_dir=$(dirname "$PROGRESS_FILE")
+    if [ ! -d "$progress_dir" ]; then
+        mkdir -p "$progress_dir" 2>/dev/null || true
+    fi
+    progress_tmp="$PROGRESS_FILE.tmp.$$"
+    {
+        printf '{"stage":"%s","at":"%s","version":"%s"' \
+            "$1" "$progress_at" "$(progress_escape "$2")"
+        if [ -n "$3" ]; then
+            printf ',"archive":"%s","total_bytes":%s' "$(progress_escape "$3")" "$progress_bytes"
+        fi
+        if [ -n "$5" ]; then
+            printf ',"detail":"%s"' "$(progress_escape "$5")"
+        fi
+        printf '}\n'
+    } > "$progress_tmp" 2>/dev/null || { rm -f "$progress_tmp" 2>/dev/null || true; return 0; }
+    mv -f "$progress_tmp" "$PROGRESS_FILE" 2>/dev/null || rm -f "$progress_tmp" 2>/dev/null || true
+    return 0
+}
+
 # 0. Resolve the install directory - respect XDG_DATA_HOME when set.
 if [ -n "${KEPLER_INSTALL_DIR:-}" ]; then
     INSTALL_DIR="$KEPLER_INSTALL_DIR"
@@ -189,6 +233,7 @@ if [ -z "$key" ]; then
 fi
 
 # 2. Validate the key before downloading anything.
+progress_write validating "" "" "" "checking the license key"
 echo "Validating license..."
 
 # License key hygiene: validate-key needs no auth header; the key travels only in
@@ -231,6 +276,8 @@ TERMS_TEXT_URL="https://get.keplercrew.com/terms/v1.txt"
 TERMS_RECORD_URL="https://admin.aichargelabs.com/api/metering/terms-acceptance"
 TERMS_FILE="$LICENSE_DIR/terms-acceptance.json"
 TERMS_CHANNEL="beta"
+
+progress_write terms "" "" "" "licence terms v$TERMS_VERSION"
 
 terms_sha256_of() {
     if command -v sha256sum >/dev/null 2>&1; then
@@ -400,6 +447,7 @@ elif [ "$terms_remote" != "true" ]; then
 fi
 
 # 3. Resolve the release (latest published stable or beta, or KEPLER_VERSION).
+progress_write resolving "" "" "" "finding the release"
 echo "Fetching available releases..."
 
 # Use curl config from stdin to pass Authorization header without exposing in ps.
@@ -790,6 +838,7 @@ if [ "$INSTALLED" = "$version" ] && [ "${KEPLER_FORCE-}" != "1" ] && [ "${KEPLER
     printf '%s' "$INSTALL_CHANNEL" > "$INSTALL_DIR/channel.txt"
     chmod 644 "$INSTALL_DIR/channel.txt"
     echo "Channel set to $INSTALL_CHANNEL."
+    progress_write done "$version" "" "" "already up to date"
     exit 0
 fi
 
@@ -804,6 +853,9 @@ fi
 # Extract Location header and checksum (BSD-compatible parsing).
 location=$(sed -n 's/^[Ll]ocation: *//p' "$meta_headers" | tr -d '\r' | head -1)
 expected=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"checksum":"\([0-9A-Fa-f]*\)".*/\1/p')
+
+# The artifact size comes from the same metadata answer (0 when it is absent).
+artifact_bytes=$(tr -d ' \n\r' < "$meta_body" | sed -n 's/.*"size":\([0-9][0-9]*\).*/\1/p' | head -1)
 
 # Checksum fail-closed: empty/missing checksum is a hard error.
 if [ -z "$location" ]; then
@@ -825,15 +877,18 @@ if [ "${KEPLER_DRY_RUN-}" = "1" ]; then
     fi
     echo "Artifact:  $filename"
     echo "SHA256:    $expected"
+    progress_write done "$version" "" "" "dry run"
     exit 0
 fi
 
 # 5. Download from the signed URL (time-limited, no credentials attached).
 echo "Downloading KeplerCrew $version..."
 archive="$tmpdir/$filename"
+progress_write downloading "$version" "$archive" "$artifact_bytes" "downloading $filename"
 curl -fsSL "$location" -o "$archive"
 
 # 6. Verify checksum.
+progress_write verifying "$version" "" "" "checking the checksum"
 if command -v sha256sum >/dev/null 2>&1; then
     actual=$(sha256sum "$archive" | sed 's/[[:space:]].*//')
 elif command -v shasum >/dev/null 2>&1; then
@@ -849,6 +904,7 @@ fi
 echo "Checksum OK."
 
 # 6b. Stop a running KeplerCrew from this install dir before extraction.
+progress_write stopping "$version" "" "" "stopping the running KeplerCrew"
 pids=$(pgrep -f "$INSTALL_DIR" 2>/dev/null || true)
 stopped=0
 for pid in $pids; do
@@ -863,6 +919,7 @@ done
 if [ "$stopped" = "1" ]; then sleep 2; fi
 
 # 7. Extract to staging directory, validate run.sh exists.
+progress_write installing "$version" "" "" "installing to $INSTALL_DIR"
 echo "Installing to $INSTALL_DIR..."
 mkdir -p "$staging_dir"
 tar -xzf "$archive" -C "$staging_dir"
@@ -928,12 +985,16 @@ echo "KeplerCrew $version installed."
 
 # 9. Launch.
 if [ -f "$INSTALL_DIR/run.sh" ] && [ "${KEPLER_NO_LAUNCH-}" != "1" ]; then
+    progress_write starting "$version" "" "" "starting KeplerCrew"
     echo "Starting KeplerCrew..."
     chmod +x "$INSTALL_DIR/run.sh"
     (cd "$INSTALL_DIR" && nohup ./run.sh >/dev/null 2>&1 &)
 else
+    progress_write starting "$version" "" "" "launch skipped (KEPLER_NO_LAUNCH)"
     echo "Run it any time: $INSTALL_DIR/run.sh"
 fi
+
+progress_write done "$version" "" "" "KeplerCrew $version installed"
 
 exit 0
 

@@ -100,6 +100,7 @@ AiChargeLabs. Updates do not ask again until the terms change.
 | `KEPLER_ACCEPT_TERMS=v1` | Accept the [KeplerCrew Licence Terms v1.0](https://get.keplercrew.com/terms/v1/) without a prompt (unattended installs) |
 | `KEPLER_FORCE=1` | Reinstall even when already on the resolved version |
 | `KEPLER_FORCE_RUNNING=1` | Update or uninstall even while runs are live |
+| `KEPLER_PROGRESS_FILE` | Path of the progress file the in-app updater reads (one JSON object per install stage) |
 
 ## What the installer does
 

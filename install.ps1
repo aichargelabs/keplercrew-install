@@ -9,6 +9,7 @@
 #   KEPLER_NO_LAUNCH    set to 1 to skip launching after install
 #   KEPLER_ACCEPT_TERMS set to v1 to accept the KeplerCrew Licence Terms without a prompt
 #   KEPLER_FORCE        set to 1 to reinstall even when already on the resolved version
+#   KEPLER_PROGRESS_FILE optional path of the progress file the in-app updater reads
 # Security: SAC/Code Integrity state is read only; no firewall or Windows
 #   security policy is changed. SAC-enabled machines install signed bundles only.
 # Author: aichargelabs.
@@ -389,6 +390,54 @@ function Send-KeplerTermsRecord {
     catch { return $false }
 }
 
+function Write-KeplerProgress {
+    # Progress reporting for the in-app update. With KEPLER_PROGRESS_FILE unset
+    # nothing is written and nothing is printed, so the installer behaves exactly
+    # as it did before. When it is set, one JSON object is written at every stage
+    # (temporary file plus rename, so a reader never sees half an object) and the
+    # app can show what the installer is doing. The license key is never part of
+    # that object.
+    param(
+        [string]$Stage,
+        [string]$Version = '',
+        [string]$Archive = '',
+        [long]$TotalBytes = 0,
+        [string]$Detail = ''
+    )
+    $path = $env:KEPLER_PROGRESS_FILE
+    if ([string]::IsNullOrWhiteSpace($path)) { return }
+    $record = [ordered]@{
+        stage   = $Stage
+        at      = [DateTime]::UtcNow.ToString('yyyy-MM-ddTHH:mm:ssZ', [Globalization.CultureInfo]::InvariantCulture)
+        version = $Version
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Archive)) {
+        $record['archive'] = $Archive
+        $record['total_bytes'] = [long]$TotalBytes
+    }
+    if (-not [string]::IsNullOrWhiteSpace($Detail)) {
+        $record['detail'] = $Detail
+    }
+    try {
+        $dir = Split-Path $path -Parent
+        if (-not [string]::IsNullOrWhiteSpace($dir) -and -not (Test-Path -LiteralPath $dir)) {
+            New-Item -ItemType Directory -Path $dir -Force | Out-Null
+        }
+        $tmp = $path + '.tmp.' + $PID
+        $json = $record | ConvertTo-Json -Compress
+        # UTF-8 without a BOM: the reader is a JSON parser, a BOM would break it.
+        $utf8 = New-Object System.Text.UTF8Encoding($false)
+        [System.IO.File]::WriteAllText($tmp, $json, $utf8)
+        if (Test-Path -LiteralPath $path) {
+            [System.IO.File]::Replace($tmp, $path, $null)
+        }
+        else {
+            Move-Item -LiteralPath $tmp -Destination $path -Force
+        }
+    }
+    catch { }
+}
+
 function Install-KeplerCrew {
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
@@ -499,6 +548,7 @@ function Install-KeplerCrew {
         }
 
         # 2. Validate the key before downloading anything.
+        Write-KeplerProgress -Stage 'validating' -Detail 'checking the license key'
         Write-Host 'Validating license...'
         $validation = Invoke-RestMethod -Method Post `
             -Uri ($api + '/licenses/actions/validate-key') `
@@ -511,6 +561,7 @@ function Install-KeplerCrew {
         Write-Host 'License OK.'
         # 2b. Licence terms: accepted before anything is downloaded. A decline
         #     stops here and nothing is installed.
+        Write-KeplerProgress -Stage 'terms' -Detail 'licence terms v1.0'
         $licenseId = [string]$validation.data.id
         $termsFile = Join-Path $installDir 'licenses\terms-acceptance.json'
         $termsRecord = Read-KeplerTermsRecord -Path $termsFile
@@ -547,6 +598,7 @@ function Install-KeplerCrew {
         #    catalog (it lacks an entitlement the releases are gated on). Reporting
         #    either as "version not found" sends the customer hunting for a version
         #    problem that does not exist.
+        Write-KeplerProgress -Stage 'resolving' -Detail 'finding the release'
         $auth = @{ Accept = $jsonApi; Authorization = ('License ' + $key) }
         try {
             $releaseData = (Invoke-RestMethod -Uri ($api + '/releases?limit=50') -Headers $auth).data
@@ -629,6 +681,7 @@ function Install-KeplerCrew {
         if (($installed -eq $version) -and ($env:KEPLER_FORCE -ne '1')) {
             Write-Host ('KeplerCrew ' + $version + ' is already installed and up to date.')
             Write-Host 'Set KEPLER_FORCE=1 to reinstall.'
+            Write-KeplerProgress -Stage 'done' -Version $version -Detail 'already up to date'
             return
         }
         if (-not [string]::IsNullOrWhiteSpace($installed)) {
@@ -706,6 +759,8 @@ function Install-KeplerCrew {
 
             # Free-space check: need 2.5x artifact size free
             $artifactSize = [long]$meta.data.attributes.size
+            # The artifact size comes from the same metadata answer (0 when it is absent).
+            $artifactBytes = $artifactSize
             $installDrive = (Split-Path $installDir -Qualifier)
             $freeBytes = (Get-PSDrive -Name $installDrive.TrimEnd(':')).Free
             if ($artifactSize * 2.5 -gt $freeBytes) {
@@ -723,6 +778,7 @@ function Install-KeplerCrew {
             }
             Write-Host ('Artifact: ' + $filename)
             Write-Host ('SHA256:   ' + $expected)
+            Write-KeplerProgress -Stage 'done' -Version $version -Detail 'dry run'
             return
         }
 
@@ -730,6 +786,13 @@ function Install-KeplerCrew {
         #    Retry once if download fails (signed URL may have expired mid-stream).
         $downloadAttempt = 0
         $downloadSucceeded = $false
+        $downloadDir = Join-Path $env:TEMP ('keplercrew-install-' + $PID)
+        New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
+        $zipPath = Join-Path $downloadDir $filename
+        Write-KeplerProgress -Stage 'downloading' -Version $version -Archive $zipPath `
+            -TotalBytes $artifactBytes -Detail ('downloading ' + $filename)
+        # The PowerShell 5.1 progress bar slows the download down; it is noise here.
+        $ProgressPreference = 'SilentlyContinue'
 
         while ($downloadAttempt -lt 2 -and -not $downloadSucceeded) {
             $downloadAttempt++
@@ -759,9 +822,6 @@ function Install-KeplerCrew {
             }
 
             Write-Host ('Downloading KeplerCrew ' + $version + '...')
-            $downloadDir = Join-Path $env:TEMP ('keplercrew-install-' + $PID)
-            New-Item -ItemType Directory -Path $downloadDir -Force | Out-Null
-            $zipPath = Join-Path $downloadDir $filename
             try {
                 Invoke-WebRequest -Uri $location -OutFile $zipPath -UseBasicParsing -TimeoutSec 300
                 $downloadSucceeded = $true
@@ -775,6 +835,7 @@ function Install-KeplerCrew {
         }
 
         # 6. Verify checksum.
+        Write-KeplerProgress -Stage 'verifying' -Version $version -Detail 'checking the checksum'
         if (-not [string]::IsNullOrWhiteSpace($expected)) {
             # .NET directly, not Get-FileHash: that cmdlet's module fails to load when
             # Windows PowerShell inherits a PowerShell 7 PSModulePath (tool-launched shells).
@@ -793,6 +854,7 @@ function Install-KeplerCrew {
         #     (still never kill anything outside the install dir).
         #     Note: powershell.exe hosting run.ps1 cannot be path-matched;
         #     cwd locks are handled by the .old-swap approach.
+        Write-KeplerProgress -Stage 'stopping' -Version $version -Detail 'stopping the running KeplerCrew'
         $prefix = $installDir.TrimEnd('\') + '\'
         $running = Get-Process -Name 'kepler-backend', 'kepler-engine', 'kepler', 'llama-server', 'whisper-server' -ErrorAction SilentlyContinue |
             Where-Object {
@@ -809,6 +871,7 @@ function Install-KeplerCrew {
         }
 
         # 7. Extract to staging dir, validate, then atomic swap.
+        Write-KeplerProgress -Stage 'installing' -Version $version -Detail ('installing to ' + $installDir)
         Write-Host ('Installing to ' + $installDir + '...')
         $stagingDir = $installDir + '.new-' + $PID
         if (Test-Path -LiteralPath $stagingDir) { Remove-Item -Recurse -Force -LiteralPath $stagingDir }
@@ -932,6 +995,7 @@ function Install-KeplerCrew {
         # 10. Launch, then verify the backend on loopback only.
         $runScript = Join-Path $installDir 'run.ps1'
         if ((Test-Path -LiteralPath $runScript) -and ($env:KEPLER_NO_LAUNCH -ne '1')) {
+            Write-KeplerProgress -Stage 'starting' -Version $version -Detail 'starting KeplerCrew'
             Write-Host 'Starting KeplerCrew...'
             $launchStartedAt = Get-Date
             Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $runScript + '"') -WorkingDirectory $installDir
@@ -944,8 +1008,11 @@ function Install-KeplerCrew {
             }
         }
         else {
+            Write-KeplerProgress -Stage 'starting' -Version $version -Detail 'launch skipped (KEPLER_NO_LAUNCH)'
             Write-Host ('Run it any time: powershell -NoProfile -ExecutionPolicy Bypass -File "' + $runScript + '"')
         }
+
+        Write-KeplerProgress -Stage 'done' -Version $version -Detail ('KeplerCrew ' + $version + ' installed')
     }
     catch {
         # Error path safe under iex: do NOT exit (closes customer's console)

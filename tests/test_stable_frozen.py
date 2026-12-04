@@ -13,9 +13,11 @@ ROOT = Path(__file__).resolve().parents[1]
 # Only the installer guard block changed in the stable scripts; release logic is frozen.
 # 2026-11-30: licence terms gate (KeplerCrew Licence Terms v1.0) after the licence check;
 # release logic unchanged.
+# 2026-12-04: in-app update progress file (KEPLER_PROGRESS_FILE): one JSON object
+# per install stage, written atomically; release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "f5f528144abc3b9e903a8b44344d5034ee04b344af32fced5beb73093a825136",
-    "install.sh": "cdd471ffe2cf764cfb339364221cbc868824c5b9a2e26183617819ec3558f09a",
+    "install.ps1": "6a43ce3306dd0116dff8d21f038eb911a3ba57dfb899f8f2266d0b1160fb6ba0",
+    "install.sh": "fc81cccc472c6251bda708f43892476ccb2b146373d1f89720b3f07c50148098",
 }
 
 
