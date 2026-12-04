@@ -24,7 +24,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # the contents when the folder itself cannot be renamed, starts the old version
 # again when the swap fails, and returns exit 1 to the in-app updater.
 FROZEN_SHA256 = {
-    "install.ps1": "012fa2b48ff6cb13f722ed433deb263f7c74b7481d1157833422144ac4b794f0",
+    "install.ps1": "e626ee35522156319fd251e7f794fb693b1cc7376afe37f78c06f1009e010471",
     "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
 }
 

@@ -609,7 +609,9 @@ class SwapSurvivesAFolderInUseTest(unittest.TestCase):
             text = (ROOT / name).read_text(encoding="utf-8")
             self.assertIn("Set-Location -LiteralPath $installParent", text, name)
             self.assertIn("$contentsSwapped = $true", text, name)
-            self.assertIn("Put the old version back exactly as it was.", text, name)
+            self.assertIn("Put the old version back exactly as it was", text, name)
+            self.assertIn("(error SWAP-RESTORE)", text, name)
+            self.assertIn("Never start a half restored install.", text, name)
 
     def test_ps1_failed_swap_restarts_the_old_version_and_reports_it(self):
         for name in PS1_SCRIPTS:

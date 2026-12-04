@@ -1041,7 +1041,9 @@ function Install-KeplerCrew {
             # itself cannot be renamed. Its contents can: move the old files out
             # and the new files in, and put the old ones back if that fails.
             $contentsSwapped = $false
+            $restoreFailed = $false
             if ((Test-Path -LiteralPath $installDir) -and (Test-Path -LiteralPath $stagingDir)) {
+                $movedIn = New-Object System.Collections.Generic.List[string]
                 try {
                     if (Test-Path -LiteralPath $oldDir) {
                         Remove-Item -LiteralPath $oldDir -Recurse -Force -ErrorAction Stop
@@ -1052,29 +1054,56 @@ function Install-KeplerCrew {
                     }
                     foreach ($item in (Get-ChildItem -LiteralPath $stagingDir -Force)) {
                         Move-Item -LiteralPath $item.FullName -Destination (Join-Path $installDir $item.Name) -Force -ErrorAction Stop
+                        $movedIn.Add($item.Name)
                     }
                     Remove-Item -LiteralPath $stagingDir -Recurse -Force -ErrorAction SilentlyContinue
                     $contentsSwapped = $true
                 }
                 catch {
                     $renameError = $renameError + ' | ' + $_.Exception.Message
-                    # Put the old version back exactly as it was.
+                    # Put the old version back exactly as it was: new files go
+                    # back to the staging folder first, then the old files return.
+                    foreach ($name in $movedIn) {
+                        try {
+                            Move-Item -LiteralPath (Join-Path $installDir $name) -Destination (Join-Path $stagingDir $name) -Force -ErrorAction Stop
+                        }
+                        catch { $restoreFailed = $true }
+                    }
                     if (Test-Path -LiteralPath $oldDir) {
                         foreach ($item in (Get-ChildItem -LiteralPath $oldDir -Force)) {
                             $back = Join-Path $installDir $item.Name
-                            try {
-                                if (Test-Path -LiteralPath $back) {
-                                    Remove-Item -LiteralPath $back -Recurse -Force -ErrorAction Stop
+                            $restored = $false
+                            for ($try = 0; $try -lt 3 -and -not $restored; $try++) {
+                                try {
+                                    if (Test-Path -LiteralPath $back) {
+                                        # The new files are back in staging, so this is the
+                                        # old item that never left (its move was refused
+                                        # half way). Keep it and drop the partial copy.
+                                        if ($movedIn -contains $item.Name) { break }
+                                        Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction SilentlyContinue
+                                    }
+                                    else {
+                                        Move-Item -LiteralPath $item.FullName -Destination $back -Force -ErrorAction Stop
+                                    }
+                                    $restored = $true
                                 }
-                                Move-Item -LiteralPath $item.FullName -Destination $back -Force -ErrorAction Stop
+                                catch { Start-Sleep -Milliseconds 300 }
                             }
-                            catch { }
+                            if (-not $restored) { $restoreFailed = $true }
                         }
-                        if (-not (Get-ChildItem -LiteralPath $oldDir -Force)) {
+                        if (-not $restoreFailed -and -not (Get-ChildItem -LiteralPath $oldDir -Force)) {
                             Remove-Item -LiteralPath $oldDir -Force -ErrorAction SilentlyContinue
                         }
                     }
                 }
+            }
+            if ($restoreFailed) {
+                # Never start a half restored install. Say exactly where the
+                # previous version is kept.
+                Write-Host ('Swap failed: ' + $renameError)
+                Write-Host ('The previous version could not be put back. Its files are kept in: ' + $oldDir)
+                Write-Host ('The new version is kept in: ' + $stagingDir)
+                throw ('Installation failed during swap (error SWAP-RESTORE). Close every KeplerCrew window and any terminal open in the KeplerCrew folder, then run the installer again.')
             }
             if ($contentsSwapped) {
                 $swapSucceeded = $true
