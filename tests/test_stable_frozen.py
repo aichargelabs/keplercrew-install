@@ -31,7 +31,7 @@ ROOT = Path(__file__).resolve().parents[1]
 # the saved key is dead, and writes a new key to both places the app reads; the app is
 # started without KEPLER_LICENSE_KEY; release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "124a0b4b4167e3a56c2a49576095af2ba0d4165e96e133e3696fa479e7168ea5",
+    "install.ps1": "49130aac8e9863d92277e738358befba789c2b0c4374e083c2673a79aff35dc0",
     "install.sh": "2bd5c884aa3d1c9864922b3707bb4407297933569e3971d1d0d1da020e90d641",
 }
 
