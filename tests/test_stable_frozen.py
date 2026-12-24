@@ -27,9 +27,12 @@ ROOT = Path(__file__).resolve().parents[1]
 # to finish its exit cleanup before it starts the new version.
 # 2026-12-04: the new version is started without the packed backend's private runtime
 # settings (_MEIPASS2, _PYI_*) that the in-app updater inherits from the old backend.
+# 2026-12-24: the licence key step offers to keep or change the saved key, asks again when
+# the saved key is dead, and writes a new key to both places the app reads; the app is
+# started without KEPLER_LICENSE_KEY; release logic unchanged.
 FROZEN_SHA256 = {
-    "install.ps1": "dffbb72b5e32273c2e2fc9f8f3f5d8c4d6a5f05f7b729b0b3d8d8d39a40c1e4d",
-    "install.sh": "5fec0e67f32ffb8b4db2cee2c1feb677359f7a6f49e450ab5a4cde48c558130d",
+    "install.ps1": "124a0b4b4167e3a56c2a49576095af2ba0d4165e96e133e3696fa479e7168ea5",
+    "install.sh": "2bd5c884aa3d1c9864922b3707bb4407297933569e3971d1d0d1da020e90d641",
 }
 
 

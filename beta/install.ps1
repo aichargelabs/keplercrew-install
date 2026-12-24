@@ -2,7 +2,8 @@
 # Usage: powershell -NoProfile -ExecutionPolicy Bypass -Command "iex (irm https://get.keplercrew.com/beta/install.ps1)"
 # Running it again updates an existing install to the latest published stable or beta release.
 # Env:
-#   KEPLER_LICENSE_KEY  license key (existing install's stored key is reused; prompted otherwise)
+#   KEPLER_LICENSE_KEY  license key (otherwise the installer offers to keep the saved key or asks for one)
+#   KEPLER_KEEP_KEY     set to 1 to keep a working saved key without asking
 #   KEPLER_VERSION      optional version such as 1.0.0-beta.1 (default: latest)
 #   KEPLER_CHANNEL      beta (default: stable and beta releases) or stable (stable only)
 #   KEPLER_DRY_RUN      set to 1 to resolve and print the release without downloading
@@ -249,6 +250,170 @@ function Compare-KeplerVersion {
         if ($leftOrder.$part -lt $rightOrder.$part) { return -1 }
     }
     return 0
+}
+
+# Licence key: an update keeps the saved key unless the customer pastes another
+# one. A saved key that no longer works is explained and replaced, never a dead end.
+function Get-KeplerAppKeyPath {
+    # run.ps1 always starts the app with this data folder, and a key saved there
+    # (Settings > License) wins over licenses\customer.key.
+    if ([string]::IsNullOrWhiteSpace($env:USERPROFILE)) { return $null }
+    return (Join-Path $env:USERPROFILE '.kepler-trial\license.key')
+}
+
+function Read-KeplerKeyFile {
+    param([string]$Path)
+    if ([string]::IsNullOrWhiteSpace($Path) -or -not (Test-Path -LiteralPath $Path)) { return '' }
+    try { return ([string](Get-Content -LiteralPath $Path -Raw -ErrorAction Stop)).Trim() }
+    catch { return '' }
+}
+
+function Write-KeplerKeyFile {
+    # User-only ACL, never world-readable. The previous file goes first: its ACL has
+    # inheritance stripped, so writing over it can fail with "Access is denied".
+    param([string]$Path, [string]$Key)
+    # Fully qualified identity (DOMAIN\User). A bare user name is ambiguous -- when it
+    # equals the machine name, icacls resolves it to the machine account and locks
+    # the file out of future updates.
+    $me = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    New-Item -ItemType Directory -Path (Split-Path -Parent $Path) -Force | Out-Null
+    if (Test-Path -LiteralPath $Path) {
+        icacls $Path /grant ($me + ':(F)') | Out-Null
+        Remove-Item -LiteralPath $Path -Force
+    }
+    Set-Content -LiteralPath $Path -Value $Key -NoNewline -Encoding ascii
+    icacls $Path /inheritance:r /grant:r ($me + ':(R,W)') | Out-Null
+}
+
+function Save-KeplerLicenseKey {
+    # Both places the app reads. Without the second one a new key is stored and then
+    # ignored, because the app prefers its own copy. A first install has no app copy
+    # yet; run.ps1 creates it from customer.key. The app copy is only replaced by a
+    # key the customer chose, never by a silent fallback.
+    param([string]$InstallerKeyPath, [string]$AppKeyPath, [string]$Key, [bool]$Chosen)
+    # Always rewritten: the folder swap copies this file without its user-only ACL.
+    Write-KeplerKeyFile -Path $InstallerKeyPath -Key $Key
+    $appKey = Read-KeplerKeyFile -Path $AppKeyPath
+    if ($Chosen -and -not [string]::IsNullOrWhiteSpace($appKey) -and $appKey -cne $Key) {
+        # The files are already in place here: say it, never stop half way.
+        try { Write-KeplerKeyFile -Path $AppKeyPath -Key $Key }
+        catch { Write-Host ('Could not update the license key in the app (' + $_.Exception.Message + '). Change it there under Settings > License.') }
+    }
+}
+
+function Test-KeplerLicenseKey {
+    # Asks the licence server. A network failure throws; it never counts as a bad key.
+    param([string]$Api, [string]$Key)
+    $jsonApi = 'application/vnd.api+json'
+    try {
+        $answer = Invoke-RestMethod -Method Post -Uri ($Api + '/licenses/actions/validate-key') `
+            -ContentType $jsonApi -Headers @{ Accept = $jsonApi } `
+            -Body (@{ meta = @{ key = $Key } } | ConvertTo-Json)
+    }
+    catch {
+        throw ('Could not check the license key with the license server: ' + $_.Exception.Message +
+               ' Check your network and try again.')
+    }
+    $result = @{ Key = $Key; Valid = [bool]$answer.meta.valid; Code = [string]$answer.meta.code; Id = ''; Expiry = ''; Chosen = $false }
+    if ($null -ne $answer.data) {
+        $result.Id = [string]$answer.data.id
+        if ($answer.data.attributes.expiry) {
+            try {
+                $when = ([DateTimeOffset]$answer.data.attributes.expiry).ToLocalTime()
+                $result.Expiry = $when.ToString('d MMM yyyy', [Globalization.CultureInfo]::InvariantCulture)
+            }
+            catch { }
+        }
+    }
+    return $result
+}
+
+function Get-KeplerLicenseProblem {
+    param($Check)
+    switch ($Check.Code) {
+        'EXPIRED'   { if ($Check.Expiry) { return 'it expired on ' + $Check.Expiry + ' (EXPIRED)' } else { return 'it has expired (EXPIRED)' } }
+        'SUSPENDED' { return 'it is suspended (SUSPENDED)' }
+        'NOT_FOUND' { return 'it was not found, check that it was pasted whole (NOT_FOUND)' }
+        default     { return 'the license server refused it (' + $Check.Code + ')' }
+    }
+}
+
+function Select-KeplerLicenseKey {
+    # Returns the check result of the key to install with. Chosen is true when the
+    # customer picked it, false when a saved key was used without asking.
+    param(
+        [string]$EnvKey,
+        [string[]]$SavedKeys,
+        [bool]$Interactive,
+        [bool]$KeepSaved,
+        [scriptblock]$Checker,
+        [scriptblock]$Reader
+    )
+    $contact = ' Contact support@aichargelabs.com.'
+    if (-not [string]::IsNullOrWhiteSpace($EnvKey)) {
+        Write-Host 'Validating license...'
+        $check = & $Checker $EnvKey.Trim()
+        if (-not $check.Valid) {
+            throw ('License is not valid: the key in KEPLER_LICENSE_KEY cannot be used, ' + (Get-KeplerLicenseProblem $check) + '.' + $contact)
+        }
+        $check.Chosen = $true
+        return $check
+    }
+
+    $saved = $null
+    $problem = ''
+    foreach ($candidate in @($SavedKeys | Where-Object { -not [string]::IsNullOrWhiteSpace($_) } | Select-Object -Unique)) {
+        Write-Host 'Validating license...'
+        $check = & $Checker $candidate.Trim()
+        if ($check.Valid) { $saved = $check; break }
+        if (-not $problem) { $problem = Get-KeplerLicenseProblem $check }
+    }
+
+    if ($problem -and $null -ne $saved) {
+        Write-Host ('The license key saved in the app cannot be used: ' + $problem + '.')
+    }
+    if ($null -ne $saved -and ($KeepSaved -or -not $Interactive)) {
+        Write-Host 'Using the stored license key.'
+        return $saved
+    }
+    if (-not $Interactive) {
+        if ($problem) {
+            throw ('License is not valid: the saved key cannot be used, ' + $problem +
+                   '. Set KEPLER_LICENSE_KEY to a new key and run again.' + $contact)
+        }
+        throw 'Set KEPLER_LICENSE_KEY when running non-interactively.'
+    }
+
+    if ($null -ne $saved) {
+        $until = if ($saved.Expiry) { ', valid until ' + $saved.Expiry } else { '' }
+        Write-Host ('This machine has a working license key' + $until + '.')
+        $question = 'Press Enter to use it, or paste a new license key'
+        # A scheduled update has a console but nobody in front of it.
+        $wait = 60
+    }
+    else {
+        if ($problem) { Write-Host ('The saved license key cannot be used: ' + $problem + '.') }
+        $question = 'Enter your KeplerCrew license key'
+        $wait = 0
+    }
+    for ($attempt = 1; $attempt -le 3; $attempt++) {
+        $answer = & $Reader $question $wait
+        $typed = ([string]$answer).Trim()
+        if ([string]::IsNullOrWhiteSpace($typed)) {
+            if ($null -ne $saved) {
+                $saved.Chosen = ($null -ne $answer)
+                Write-Host 'Using the stored license key.'
+                return $saved
+            }
+            Write-Host 'A license key is required.'
+            continue
+        }
+        Write-Host 'Validating license...'
+        $check = & $Checker $typed
+        if ($check.Valid) { $check.Chosen = $true; return $check }
+        Write-Host ('That license key cannot be used: ' + (Get-KeplerLicenseProblem $check) + '.')
+    }
+    throw ('License is not valid: no working license key was entered. Nothing was changed.' + $contact)
 }
 
 # Licence terms: the customer accepts the KeplerCrew Licence Terms v1.0 right
@@ -568,45 +733,39 @@ function Install-KeplerCrew {
             Write-Host ('Smart App Control is ' + $sacState + ' -- the downloaded bundle must be Authenticode-signed.')
         }
 
-        # 1. License key -- env var, stored key from a previous install, or prompt
-        #    (never echoed, never left in shell history).
-        $key = $env:KEPLER_LICENSE_KEY
-        if ([string]::IsNullOrWhiteSpace($key) -and (Test-Path -LiteralPath $licenseFile)) {
-            $key = ([string](Get-Content -LiteralPath $licenseFile -Raw)).Trim()
-            if (-not [string]::IsNullOrWhiteSpace($key)) {
-                Write-Host 'Using the stored license key.'
-            }
-        }
-        if ([string]::IsNullOrWhiteSpace($key)) {
-            if ([Console]::IsInputRedirected) {
-                throw 'Set KEPLER_LICENSE_KEY when running non-interactively.'
-            }
-            $secure = Read-Host 'Enter your KeplerCrew license key' -AsSecureString
-            $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
-            $key = [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr)
-            [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr)
-        }
-        $key = $key.Trim()
-        if ([string]::IsNullOrWhiteSpace($key)) {
-            throw 'A license key is required.'
-        }
-
-        # 2. Validate the key before downloading anything.
+        # 1. License key -- env var, the saved key, or a new one from the customer
+        #    (never echoed, never left in shell history). 2. It is validated before
+        #    anything is downloaded.
         Write-KeplerProgress -Stage 'validating' -Detail 'checking the license key'
-        Write-Host 'Validating license...'
-        $validation = Invoke-RestMethod -Method Post `
-            -Uri ($api + '/licenses/actions/validate-key') `
-            -ContentType $jsonApi -Headers @{ Accept = $jsonApi } `
-            -Body (@{ meta = @{ key = $key } } | ConvertTo-Json)
-        if (-not $validation.meta.valid) {
-            $code = [string]$validation.meta.code
-            throw ('License is not valid (' + $code + '). Contact support@aichargelabs.com.')
-        }
+        $appKeyFile = Get-KeplerAppKeyPath
+        $license = Select-KeplerLicenseKey -EnvKey $env:KEPLER_LICENSE_KEY `
+            -SavedKeys @((Read-KeplerKeyFile -Path $appKeyFile), (Read-KeplerKeyFile -Path $licenseFile)) `
+            -Interactive (-not [Console]::IsInputRedirected) `
+            -KeepSaved ($env:KEPLER_KEEP_KEY -eq '1') `
+            -Checker { param($candidate) Test-KeplerLicenseKey -Api $api -Key $candidate } `
+            -Reader {
+                param($question, $wait)
+                if ($wait -gt 0) {
+                    # Returns nothing when no key is pressed in time.
+                    Write-Host ($question + ' (' + $wait + ' s, then it is kept): ') -NoNewline
+                    $deadline = (Get-Date).AddSeconds($wait)
+                    while (-not [Console]::KeyAvailable) {
+                        if ((Get-Date) -gt $deadline) { Write-Host ''; return $null }
+                        Start-Sleep -Milliseconds 100
+                    }
+                    $secure = Read-Host -AsSecureString
+                }
+                else { $secure = Read-Host $question -AsSecureString }
+                $bstr = [Runtime.InteropServices.Marshal]::SecureStringToBSTR($secure)
+                try { [Runtime.InteropServices.Marshal]::PtrToStringAuto($bstr) }
+                finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
+            }
+        $key = $license.Key
         Write-Host 'License OK.'
         # 2b. Licence terms: accepted before anything is downloaded. A decline
         #     stops here and nothing is installed.
         Write-KeplerProgress -Stage 'terms' -Detail 'licence terms v1.0'
-        $licenseId = [string]$validation.data.id
+        $licenseId = [string]$license.Id
         $termsFile = Join-Path $installDir 'licenses\terms-acceptance.json'
         $termsRecord = Read-KeplerTermsRecord -Path $termsFile
         if (Test-KeplerTermsRecordCurrent -Record $termsRecord -LicenseId $licenseId) {
@@ -875,6 +1034,7 @@ function Install-KeplerCrew {
         if (($installed -eq $version) -and ($env:KEPLER_FORCE -ne '1') -and ($env:KEPLER_DRY_RUN -ne '1')) {
             Write-Host ('KeplerCrew ' + $version + ' is already installed and up to date.')
             Write-Host 'Set KEPLER_FORCE=1 to reinstall.'
+            Save-KeplerLicenseKey -InstallerKeyPath $licenseFile -AppKeyPath $appKeyFile -Key $key -Chosen $license.Chosen
             Set-Content -LiteralPath (Join-Path $installDir 'channel.txt') -Value $installChannel -NoNewline -Encoding ascii
             Write-Host ('Channel set to ' + $installChannel + '.')
             Write-KeplerProgress -Stage 'done' -Version $version -Detail 'already up to date'
@@ -1179,22 +1339,9 @@ function Install-KeplerCrew {
         # Write version.txt LAST, only after swap succeeded
         Set-Content -LiteralPath $versionFile -Value $version -NoNewline -Encoding ascii
 
-        # 8. Store the license for the launcher -- user-only ACL, never world-readable.
-        #    Delete any previous key file first: its ACL has inheritance stripped, so an
-        #    update would otherwise fail with "Access to the path is denied".
+        # 8. Store the license for the launcher and the app -- user-only ACL.
         $licenseDir = Join-Path $installDir 'licenses'
-        New-Item -ItemType Directory -Path $licenseDir -Force | Out-Null
-        if (Test-Path -LiteralPath $licenseFile) {
-            # takeown-free: we own the directory, so grant ourselves delete rights first.
-            icacls $licenseFile /grant ([Security.Principal.WindowsIdentity]::GetCurrent().Name + ':(F)') | Out-Null
-            Remove-Item -LiteralPath $licenseFile -Force
-        }
-        Set-Content -LiteralPath $licenseFile -Value $key -NoNewline -Encoding ascii
-        # Use the FULLY QUALIFIED identity (DOMAIN\User). A bare user name is ambiguous --
-        # when the account name equals the machine name, icacls resolves it to the machine
-        # account and writes an empty principal, locking the file out of future updates.
-        icacls $licenseFile /inheritance:r `
-            /grant:r ([Security.Principal.WindowsIdentity]::GetCurrent().Name + ':(R,W)') | Out-Null
+        Save-KeplerLicenseKey -InstallerKeyPath $licenseFile -AppKeyPath $appKeyFile -Key $key -Chosen $license.Chosen
 
         # The folder swap replaced licenses\, so keep the terms acceptance next to the key.
         Write-KeplerTermsRecord -Path (Join-Path $licenseDir 'terms-acceptance.json') -Record $termsRecord
@@ -1229,7 +1376,14 @@ function Install-KeplerCrew {
             Write-Host 'Starting KeplerCrew...'
             Clear-KeplerPackedAppEnvironment
             $launchStartedAt = Get-Date
-            Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $runScript + '"') -WorkingDirectory $installDir
+            # The key is saved now. Handing the variable on would lock Settings > License
+            # in the app until its next start.
+            $envKey = $env:KEPLER_LICENSE_KEY
+            $env:KEPLER_LICENSE_KEY = $null
+            try {
+                Start-Process powershell -ArgumentList '-NoProfile', '-ExecutionPolicy', 'Bypass', '-File', ('"' + $runScript + '"') -WorkingDirectory $installDir
+            }
+            finally { $env:KEPLER_LICENSE_KEY = $envKey }
             $healthyOn = Wait-KeplerLoopbackHealth
             if ($healthyOn -gt 0) {
                 Write-Host ('Backend healthy on 127.0.0.1:' + $healthyOn + ' -- UI: http://127.0.0.1:' + $healthyOn + '/')

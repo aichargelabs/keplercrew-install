@@ -3,7 +3,8 @@
 # Usage: curl -fsSL https://get.keplercrew.com/install.sh | sh
 # Running it again updates an existing install to the latest published release.
 # Env:
-#   KEPLER_LICENSE_KEY  license key (existing install's stored key is reused; prompted otherwise)
+#   KEPLER_LICENSE_KEY  license key (otherwise the installer offers to keep the saved key or asks for one)
+#   KEPLER_KEEP_KEY     set to 1 to keep a working saved key without asking
 #   KEPLER_VERSION      optional version such as 1.0.0 (default: latest)
 #   KEPLER_DRY_RUN      set to 1 to resolve and print the release without downloading
 #   KEPLER_INSTALL_DIR  optional install directory (default: ~/.local/share/keplercrew or $XDG_DATA_HOME/keplercrew)
@@ -175,79 +176,211 @@ else
 fi
 
 # stty safety: ensure echo is restored on interrupt, termination, or exit.
+tty_state=""
+input_src=""
 restore_stty() {
+    if [ -n "$tty_state" ] && [ -n "$input_src" ]; then
+        stty "$tty_state" < "$input_src" 2>/dev/null || true
+        tty_state=""
+    fi
     stty echo 2>/dev/null || true
 }
-trap restore_stty INT TERM EXIT
+trap restore_stty EXIT
+trap 'restore_stty; exit 130' INT
+trap 'restore_stty; exit 143' TERM
 
-# 1. License key — env var, stored key from a previous install, or prompt.
-key="${KEPLER_LICENSE_KEY-}"
-if [ -z "$key" ]; then
-    if [ -f "$LICENSE_FILE" ]; then
-        key=$(cat "$LICENSE_FILE" | tr -d '\n\r')
-        if [ -n "$key" ]; then
-            echo "Using the stored license key."
-        fi
+# 1. License key - env var, the saved key, or a new one from the customer.
+# 2. It is validated before anything is downloaded.
+# An update keeps the saved key unless the customer pastes another one. A saved
+# key that no longer works is explained and replaced, never a dead end.
+# run.sh always starts the app with this data folder, and a key saved there
+# (Settings > License) wins over licenses/customer.key.
+APP_KEY_FILE="${HOME:-}/.kepler-trial/license.key"
+
+read_key_file() {
+    [ -f "$1" ] || return 0
+    tr -d '\n\r' < "$1" 2>/dev/null | sed 's/^[[:space:]]*//;s/[[:space:]]*$//'
+}
+
+write_key_file() {
+    # User-only permissions from the first byte.
+    mkdir -p "$(dirname "$1")"
+    (umask 0077; printf '%s' "$2" > "$1.tmp.$$") && chmod 600 "$1.tmp.$$" && mv -f "$1.tmp.$$" "$1"
+}
+
+save_license_key() {
+    # Both places the app reads. Without the second one a new key is stored and
+    # then ignored, because the app prefers its own copy. A first install has no
+    # app copy yet; run.sh creates it from customer.key. The app copy is only
+    # replaced by a key the customer chose, never by a silent fallback.
+    write_key_file "$LICENSE_FILE" "$key"
+    [ "$key_chosen" = "1" ] || return 0
+    _app_key=$(read_key_file "$APP_KEY_FILE")
+    if [ -n "$_app_key" ] && [ "$_app_key" != "$key" ]; then
+        # The files are already in place here: say it, never stop half way.
+        write_key_file "$APP_KEY_FILE" "$key" ||
+            echo "Could not update the license key in the app. Change it there under Settings > License."
     fi
-fi
-if [ -z "$key" ]; then
-    # Try /dev/tty first (works under curl|sh), fall back to stdin only when unavailable.
-    input_src="/dev/tty"
-    if [ ! -r "$input_src" ]; then
-        input_src="/dev/stdin"
-    fi
-    if [ -r "$input_src" ]; then
-        printf 'Enter your KeplerCrew license key: ' >&2
-        stty -echo <"$input_src" 2>/dev/null || true
-        read -r key <"$input_src"
-        stty echo <"$input_src" 2>/dev/null || true
-        printf '\n' >&2
-    else
-        printf '%s\n' "Error: set KEPLER_LICENSE_KEY when running non-interactively." >&2
+}
+
+check_license_key() {
+    # Sets resp, valid, code and expiry. A network failure exits; it never counts
+    # as a bad key. validate-key needs no auth header; the key travels only in the
+    # JSON body, fed via stdin (-d @-) so it never appears in the process list.
+    echo "Validating license..."
+    valid="false"; code=""; expiry=""; resp=""
+    case "$1" in
+        *[\"\\]*) code="NOT_FOUND"; return 0 ;;
+    esac
+    if ! resp=$(curl -fsSL -X POST "$API/licenses/actions/validate-key" \
+        -H "Accept: $ACCEPT" -H "Content-Type: $ACCEPT" \
+        -d @- <<EOF
+{"meta":{"key":"$1"}}
+EOF
+    ); then
+        printf '%s\n' "Error: could not check the license key with the license server. Check your network and try again." >&2
         exit 1
     fi
-fi
+    if printf '%s' "$resp" | grep -q '"valid":true'; then
+        valid="true"
+    fi
+    code=$(printf '%s' "$resp" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p' | head -1)
+    expiry=$(printf '%s' "$resp" | sed -n 's/.*"expiry":"\([0-9-]*\)T.*/\1/p' | head -1)
+    [ -n "$code" ] || code="UNKNOWN"
+}
 
-# Trim whitespace.
-key=$(printf '%s' "$key" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+license_problem() {
+    case "$code" in
+        EXPIRED) if [ -n "$expiry" ]; then echo "it expired on $expiry (EXPIRED)"; else echo "it has expired (EXPIRED)"; fi ;;
+        SUSPENDED) echo "it is suspended (SUSPENDED)" ;;
+        NOT_FOUND) echo "it was not found, check that it was pasted whole (NOT_FOUND)" ;;
+        *) echo "the license server refused it ($code)" ;;
+    esac
+}
 
-if [ -z "$key" ]; then
-    printf '%s\n' "Error: a license key is required." >&2
-    exit 1
-fi
-
-# 2. Validate the key before downloading anything.
 progress_write validating "" "" "" "checking the license key"
-echo "Validating license..."
+read_key() {
+    # Sets typed. $1 = seconds to wait for the first key press, 0 = no limit.
+    # Returns 1 when nobody answered in time.
+    typed=""
+    if [ "$1" = "0" ]; then
+        stty -echo < "$input_src" 2>/dev/null || true
+        read -r typed < "$input_src" || true
+        stty echo < "$input_src" 2>/dev/null || true
+        return 0
+    fi
+    # "read" has no portable timeout. The terminal driver has one (in tenths of a
+    # second, 25 s at most), so wait for the first bytes in rounds of 20 s.
+    tty_state=$(stty -g < "$input_src" 2>/dev/null) || tty_state=""
+    stty -echo -icanon min 0 time 200 < "$input_src" 2>/dev/null || true
+    _rounds=$(($1 / 20)); _line=""
+    while [ "$_rounds" -gt 0 ] && [ -z "$_line" ]; do
+        _rounds=$((_rounds - 1))
+        _line=$(dd bs=4096 count=1 2>/dev/null < "$input_src"; printf x); _line=${_line%x}
+    done
+    _answered=1
+    if [ -n "$_line" ]; then
+        _answered=0
+        # A pasted key can arrive in pieces; the line ends with Enter.
+        while :; do
+            case "$_line" in *"$NEWLINE"*) break ;; esac
+            _more=$(dd bs=4096 count=1 2>/dev/null < "$input_src"; printf x); _more=${_more%x}
+            [ -n "$_more" ] || break
+            _line="$_line$_more"
+        done
+        typed=${_line%%"$NEWLINE"*}
+    fi
+    restore_stty
+    return "$_answered"
+}
 
-# License key hygiene: validate-key needs no auth header; the key travels only in
-# the JSON body, fed via stdin (-d @-) so it never appears in the process list.
-resp=$(curl -fsSL -X POST "$API/licenses/actions/validate-key" \
-    -H "Accept: $ACCEPT" -H "Content-Type: $ACCEPT" \
-    -d @- <<EOF
-{"meta":{"key":"$key"}}
-EOF
-) || true
-
-# BSD-compatible parsing: use caseglob instead of GNU sed alternation.
-if printf '%s' "$resp" | grep -q '"valid":true'; then
-    valid="true"
-elif printf '%s' "$resp" | grep -q '"valid":false'; then
-    valid="false"
+NEWLINE="
+"
+key_chosen=0
+SUPPORT="Contact support@aichargelabs.com."
+key=$(printf '%s' "${KEPLER_LICENSE_KEY-}" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+if [ -n "$key" ]; then
+    check_license_key "$key"
+    if [ "$valid" != "true" ]; then
+        printf '%s\n' "Error: license is not valid: the key in KEPLER_LICENSE_KEY cannot be used, $(license_problem). $SUPPORT" >&2
+        exit 1
+    fi
+    key_chosen=1
 else
-    valid=""
-fi
+    saved_key=""; saved_expiry=""; saved_resp=""; problem=""; last_key=""
+    for key_file in "$APP_KEY_FILE" "$LICENSE_FILE"; do
+        candidate=$(read_key_file "$key_file")
+        if [ -z "$candidate" ] || [ "$candidate" = "$last_key" ]; then continue; fi
+        last_key="$candidate"
+        check_license_key "$candidate"
+        if [ "$valid" = "true" ]; then
+            saved_key="$candidate"; saved_expiry="$expiry"; saved_resp="$resp"
+            break
+        fi
+        [ -n "$problem" ] || problem=$(license_problem)
+    done
 
-if [ "$valid" != "true" ]; then
-    code=""
-    if printf '%s' "$resp" | grep -q '"code"'; then
-        code=$(printf '%s' "$resp" | sed -n 's/.*"code":"\([^"]*\)".*/\1/p')
+    # /dev/tty works under curl|sh. Opening it is the only honest test: it looks
+    # readable even when this process has no terminal.
+    input_src=""
+    if (: < /dev/tty) 2>/dev/null; then
+        input_src="/dev/tty"
+    elif [ -t 0 ]; then
+        input_src="/dev/stdin"
     fi
-    if [ -z "$code" ]; then
-        code="UNKNOWN"
+
+    if [ -n "$saved_key" ] && [ -n "$problem" ]; then
+        echo "The license key saved in the app cannot be used: $problem."
     fi
-    printf '%s\n' "Error: license is not valid ($code). Contact support@aichargelabs.com." >&2
-    exit 1
+    if [ -n "$saved_key" ] && { [ "${KEPLER_KEEP_KEY-}" = "1" ] || [ -z "$input_src" ]; }; then
+        key="$saved_key"; resp="$saved_resp"
+        echo "Using the stored license key."
+    elif [ -z "$input_src" ]; then
+        if [ -n "$problem" ]; then
+            printf '%s\n' "Error: license is not valid: the saved key cannot be used, $problem. Set KEPLER_LICENSE_KEY to a new key and run again. $SUPPORT" >&2
+        else
+            printf '%s\n' "Error: set KEPLER_LICENSE_KEY when running non-interactively." >&2
+        fi
+        exit 1
+    else
+        if [ -n "$saved_key" ]; then
+            echo "This machine has a working license key${saved_expiry:+, valid until $saved_expiry}."
+            question="Press Enter to use it, or paste a new license key (60 s, then it is kept)"
+            wait_s=60  # a scheduled update has a terminal but nobody in front of it
+        else
+            [ -z "$problem" ] || echo "The saved license key cannot be used: $problem."
+            question="Enter your KeplerCrew license key"
+            wait_s=0
+        fi
+        attempt=0
+        while [ -z "$key" ] && [ "$attempt" -lt 3 ]; do
+            attempt=$((attempt + 1))
+            printf '%s: ' "$question" >&2
+            answered=1
+            read_key "$wait_s" || answered=0
+            printf '\n' >&2
+            typed=$(printf '%s' "$typed" | sed 's/^[[:space:]]*//;s/[[:space:]]*$//')
+            if [ -z "$typed" ]; then
+                if [ -n "$saved_key" ]; then
+                    key="$saved_key"; resp="$saved_resp"; key_chosen="$answered"
+                    echo "Using the stored license key."
+                else
+                    echo "A license key is required."
+                fi
+                continue
+            fi
+            check_license_key "$typed"
+            if [ "$valid" = "true" ]; then
+                key="$typed"; key_chosen=1
+            else
+                echo "That license key cannot be used: $(license_problem)."
+            fi
+        done
+        if [ -z "$key" ]; then
+            printf '%s\n' "Error: license is not valid: no working license key was entered. Nothing was changed. $SUPPORT" >&2
+            exit 1
+        fi
+    fi
 fi
 echo "License OK."
 
@@ -715,6 +848,7 @@ fi
 if [ "$INSTALLED" = "$version" ] && [ "${KEPLER_FORCE-}" != "1" ]; then
     echo "KeplerCrew $version is already installed and up to date."
     echo "Set KEPLER_FORCE=1 to reinstall."
+    [ "${KEPLER_DRY_RUN-}" = "1" ] || save_license_key
     progress_write done "$version" "" "" "already up to date"
     exit 0
 fi
@@ -847,8 +981,7 @@ chmod 700 "$LICENSE_DIR"
 
 # 8. Store the license for the launcher - user-only file permissions (umask 0077).
 umask 0077
-printf '%s' "$key" > "$LICENSE_FILE"
-chmod 600 "$LICENSE_FILE"
+save_license_key
 
 # The folder swap replaced licenses/, so keep the terms acceptance next to the key.
 terms_write_record
@@ -864,7 +997,7 @@ if [ -f "$INSTALL_DIR/run.sh" ] && [ "${KEPLER_NO_LAUNCH-}" != "1" ]; then
     progress_write starting "$version" "" "" "starting KeplerCrew"
     echo "Starting KeplerCrew..."
     chmod +x "$INSTALL_DIR/run.sh"
-    (cd "$INSTALL_DIR" && nohup ./run.sh >/dev/null 2>&1 &)
+    (unset KEPLER_LICENSE_KEY; cd "$INSTALL_DIR" && nohup ./run.sh >/dev/null 2>&1 &)
 else
     progress_write starting "$version" "" "" "launch skipped (KEPLER_NO_LAUNCH)"
     echo "Run it any time: $INSTALL_DIR/run.sh"

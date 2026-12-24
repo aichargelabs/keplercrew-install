@@ -75,8 +75,18 @@ On macOS/Linux, re-run the installer to update in place:
 curl -fsSL https://get.keplercrew.com/install.sh | sh
 ```
 
-The installer reuses the stored license key from the previous install. To force a
-reinstall even when already on the latest version, set `KEPLER_FORCE=1`.
+On Windows, `kepler update` in a terminal does the same (8.6.17 and later).
+
+To force a reinstall even when already on the latest version, set `KEPLER_FORCE=1`.
+
+## Changing the license key
+
+Re-run the install command. It shows that a working key is saved: press Enter to use it,
+or paste a new one. Without an answer it goes on with the saved key after 60 seconds. When the saved key has expired or no longer works, the installer says
+why and asks for a new key. You can also change the key in the app under Settings > License.
+
+Without a terminal the saved key is used; set `KEPLER_LICENSE_KEY` to install with another
+key. Set `KEPLER_KEEP_KEY=1` to keep a working key without being asked.
 
 ## Licence terms
 
